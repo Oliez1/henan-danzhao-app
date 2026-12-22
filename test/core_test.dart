@@ -1,3 +1,6 @@
+import 'dart:convert';
+
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:henan_danzhao_app/core.dart';
 
@@ -158,5 +161,13 @@ void main() {
     expect(result.score, 8);
     expect(result.pendingCount, 0);
     expect(result.wrongQuestions.map((q) => q.id), contains('Q2'));
+  });
+
+  test('question bank_visible JSON values are booleans', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final raw = await rootBundle.loadString('assets/data/questions.json');
+    final list = (jsonDecode(raw) as Map<String, dynamic>)['questions'] as List;
+    expect(list.length, 3412);
+    expect(list.every((q) => q['bank_visible'] is bool), isTrue);
   });
 }

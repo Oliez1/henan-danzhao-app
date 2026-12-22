@@ -390,9 +390,10 @@ class DatabaseHelper {
       await txn.delete('questions');
       await txn.delete('papers');
       await txn.delete('subjects');
+      final batch = txn.batch();
       for (final s in subjects) {
         final m = Map<String, dynamic>.from(s as Map);
-        await txn.insert('subjects', {
+        batch.insert('subjects', {
           'id': m['id'],
           'name': m['name'],
           'sort_order': m['sort_order'],
@@ -400,7 +401,7 @@ class DatabaseHelper {
       }
       for (final pItem in papers) {
         final m = Map<String, dynamic>.from(pItem as Map);
-        await txn.insert('papers', {
+        batch.insert('papers', {
           'id': m['id'],
           'subject': m['subject'],
           'name': m['name'],
@@ -424,7 +425,7 @@ class DatabaseHelper {
       }
       for (final qItem in questions) {
         final m = Map<String, dynamic>.from(qItem as Map);
-        await txn.insert('questions', {
+        batch.insert('questions', {
           'id': m['id'],
           'subject': m['subject'],
           'paper_id': m['paper_id'],
@@ -454,9 +455,10 @@ class DatabaseHelper {
           'year': m['year'],
           'source_url': m['source_url'],
           'content_hash': m['content_hash'],
-          'bank_visible': (m['bank_visible'] as num?)?.toInt() ?? 1,
+          'bank_visible': m['bank_visible'] == true ? 1 : 0,
         });
       }
+      await batch.commit(noResult: true);
       await txn.insert('app_meta', {'key': 'seed_version', 'value': '3'},
           conflictAlgorithm: ConflictAlgorithm.replace);
     });
