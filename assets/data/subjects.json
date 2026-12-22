@@ -1,28 +1,33 @@
 {
-  "meta": {
-    "schema_version": 2,
-    "generated_at": "2026-12-23T01:47:18",
-    "source_database": "题库原始整理目录",
-    "count": 399,
-    "original_count": 379,
-    "supplement_count": 20,
-    "note": "现有原题 + 4道职测主观原题 + 2道语文原卷作文 + 20道补充练习题（非原题）。所有试卷已补全题号；补充题均标 is_original=false。"
+ "meta": {
+  "schema_version": 3,
+  "generated_at": "2026-12-23T04:52:56",
+  "source_database": "C:\\Users\\Oliez\\Desktop\\数据库",
+  "count": 3412,
+  "original_count": 3267,
+  "supplement_count": 145,
+  "note": "现有373题 + 4道职测主观原题 + 2道语文原卷作文 + 20道补充练习题（非原题）。所有试卷已补全题号；补充题均标 is_original=false。"
+ },
+ "subjects": [
+  {
+   "id": "语文",
+   "name": "语文",
+   "sort_order": 1
   },
-  "subjects": [
-    {
-      "id": "语文",
-      "name": "语文",
-      "sort_order": 1
-    },
-    {
-      "id": "数学",
-      "name": "数学",
-      "sort_order": 2
-    },
-    {
-      "id": "职测",
-      "name": "职测",
-      "sort_order": 3
-    }
-  ]
+  {
+   "id": "数学",
+   "name": "数学",
+   "sort_order": 2
+  },
+  {
+   "id": "职测",
+   "name": "职测",
+   "sort_order": 3
+  },
+  {
+   "id": "英语",
+   "name": "英语",
+   "sort_order": 4
+  }
+ ]
 }

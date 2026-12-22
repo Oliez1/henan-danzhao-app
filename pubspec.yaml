@@ -16,7 +16,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 1.2.0+3
+version: 1.3.0+4
 
 environment:
   sdk: ^3.14.4
@@ -67,6 +67,44 @@ flutter:
   assets:
     - assets/data/
     - assets/images/
+    - assets/images/new/
+    - assets/images/new/01/
+    - assets/images/new/03/
+    - assets/images/new/04/
+    - assets/images/new/07/
+    - assets/images/new/08/
+    - assets/images/new/10/
+    - assets/images/new/11/
+    - assets/images/new/14/
+    - assets/images/new/19/
+    - assets/images/new/21/
+    - assets/images/new/23/
+    - assets/images/new/24/
+    - assets/images/new/28/
+    - assets/images/new/33/
+    - assets/images/new/36/
+    - assets/images/new/37/
+    - assets/images/new/38/
+    - assets/images/new/39/
+    - assets/images/new/41/
+    - assets/images/new/44/
+    - assets/images/new/46/
+    - assets/images/new/49/
+    - assets/images/new/52/
+    - assets/images/new/55/
+    - assets/images/new/58/
+    - assets/images/new/59/
+    - assets/images/new/60/
+    - assets/images/new/62/
+    - assets/images/new/63/
+    - assets/images/new/65/
+    - assets/images/new/67/
+    - assets/images/new/68/
+    - assets/images/new/70/
+    - assets/images/new/71/
+    - assets/images/new/72/
+    - assets/images/new/73/
+    - assets/images/new/74/
 
   # To add assets to your application, add an assets section, like this:
   # assets:

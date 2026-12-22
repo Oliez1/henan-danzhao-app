@@ -93,6 +93,7 @@ class Question {
   final String gradingMode;
   final bool isAutoGradable;
   final bool isOriginal;
+  final bool bankVisible;
   final String? supplementNote;
   final String confidence;
   final String? note;
@@ -123,6 +124,7 @@ class Question {
     required this.gradingMode,
     required this.isAutoGradable,
     required this.isOriginal,
+    this.bankVisible = true,
     this.supplementNote,
     required this.confidence,
     this.note,
@@ -176,6 +178,7 @@ class Question {
       gradingMode: (m['grading_mode'] ?? 'auto') as String,
       isAutoGradable: ((m['is_auto_gradable'] as num?)?.toInt() ?? 0) == 1,
       isOriginal: ((m['is_original'] as num?)?.toInt() ?? 1) == 1,
+      bankVisible: ((m['bank_visible'] as num?)?.toInt() ?? 1) == 1,
       supplementNote: m['supplement_note'] as String?,
       confidence: (m['confidence'] ?? 'high') as String,
       note: m['note'] as String?,
@@ -266,13 +269,19 @@ class DatabaseHelper {
     final path = p.join(dir, 'henan_danzhao.db');
     _db = await openDatabase(
       path,
-      version: 2,
+      version: 3,
       onCreate: (db, version) async {
         await _createTables(db);
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         // 只新增表，不删除/重建用户数据。
         await _createTables(db);
+        if (oldVersion < 3) {
+          final cols = await db.rawQuery('PRAGMA table_info(questions)');
+          if (!cols.any((c) => c['name'] == 'bank_visible')) {
+            await db.execute('ALTER TABLE questions ADD COLUMN bank_visible INTEGER NOT NULL DEFAULT 1');
+          }
+        }
       },
     );
     await _seedIfNeeded(_db!);
@@ -307,7 +316,8 @@ class DatabaseHelper {
         is_auto_gradable INTEGER NOT NULL DEFAULT 0,
         is_original INTEGER NOT NULL DEFAULT 1,
         supplement_note TEXT, confidence TEXT, note TEXT, source TEXT,
-        year INTEGER, source_url TEXT, content_hash TEXT
+        year INTEGER, source_url TEXT, content_hash TEXT,
+        bank_visible INTEGER NOT NULL DEFAULT 1
       )''',
       '''CREATE TABLE IF NOT EXISTS user_question_state (
         question_id TEXT PRIMARY KEY, subject TEXT NOT NULL,
@@ -364,7 +374,7 @@ class DatabaseHelper {
   Future<void> _seedIfNeeded(Database db) async {
     final rows = await db.query('app_meta', where: 'key = ?', whereArgs: ['seed_version']);
     final ver = rows.isEmpty ? null : rows.first['value'];
-    if (ver == '2') return;
+    if (ver == '3') return;
     await _seed(db);
   }
 
@@ -444,9 +454,10 @@ class DatabaseHelper {
           'year': m['year'],
           'source_url': m['source_url'],
           'content_hash': m['content_hash'],
+          'bank_visible': (m['bank_visible'] as num?)?.toInt() ?? 1,
         });
       }
-      await txn.insert('app_meta', {'key': 'seed_version', 'value': '2'},
+      await txn.insert('app_meta', {'key': 'seed_version', 'value': '3'},
           conflictAlgorithm: ConflictAlgorithm.replace);
     });
   }
@@ -789,6 +800,10 @@ class QuestionRepository {
     if (paperId != null) {
       where.add('q.paper_id = ?');
       args.add(paperId);
+    } else {
+      // 同一道题可能在多套来源试卷里出现；刷题题库只保留一条，
+      // 试卷模式仍按 paper_id 取该卷的全部题。
+      where.add('q.bank_visible = 1');
     }
     if (type != null) {
       where.add('q.type = ?');
@@ -831,7 +846,9 @@ class QuestionRepository {
     if (wrongOnly) where.add('s.is_wrong_active = 1');
     if (favoriteOnly) where.add('s.is_favorite = 1');
     final rows = await db.rawQuery(
-      'SELECT COUNT(*) AS c FROM user_question_state s WHERE ${where.join(' AND ')}',
+      'SELECT COUNT(*) AS c FROM user_question_state s '
+      'JOIN questions q ON q.id = s.question_id '
+      'WHERE q.bank_visible = 1 AND ${where.join(' AND ')}',
       args,
     );
     return (rows.first['c'] as num?)?.toInt() ?? 0;
@@ -930,20 +947,26 @@ class QuestionRepository {
 
   Future<Map<String, Object?>> getOverallStats() async {
     final db = await _db;
-    final totalQ = (await db.rawQuery('SELECT COUNT(*) c FROM questions')).first['c'] as int;
+    final totalQ = (await db.rawQuery('SELECT COUNT(*) c FROM questions WHERE bank_visible = 1')).first['c'] as int;
     final seenQ = (await db.rawQuery(
-            'SELECT COUNT(*) c FROM user_question_state WHERE seen_count > 0'))
+            'SELECT COUNT(*) c FROM user_question_state s JOIN questions q ON q.id = s.question_id '
+            'WHERE q.bank_visible = 1 AND s.seen_count > 0'))
         .first['c'] as int;
     final sums = (await db.rawQuery(
-            'SELECT COALESCE(SUM(correct_count),0) c, COALESCE(SUM(wrong_count),0) w FROM user_question_state'))
+            'SELECT COALESCE(SUM(s.correct_count),0) c, COALESCE(SUM(s.wrong_count),0) w '
+            'FROM user_question_state s JOIN questions q ON q.id = s.question_id WHERE q.bank_visible = 1'))
         .first;
     final wrongActive = (await db.rawQuery(
-            'SELECT COUNT(*) c FROM user_question_state WHERE is_wrong_active = 1'))
+            'SELECT COUNT(*) c FROM user_question_state s JOIN questions q ON q.id = s.question_id '
+            'WHERE q.bank_visible = 1 AND s.is_wrong_active = 1'))
         .first['c'] as int;
     final favorites = (await db.rawQuery(
-            'SELECT COUNT(*) c FROM user_question_state WHERE is_favorite = 1'))
+            'SELECT COUNT(*) c FROM user_question_state s JOIN questions q ON q.id = s.question_id '
+            'WHERE q.bank_visible = 1 AND s.is_favorite = 1'))
         .first['c'] as int;
-    final logs = (await db.rawQuery('SELECT COUNT(*) c FROM answer_logs')).first['c'] as int;
+    final logs = (await db.rawQuery(
+            'SELECT COUNT(*) c FROM answer_logs l JOIN questions q ON q.id = l.question_id WHERE q.bank_visible = 1'))
+        .first['c'] as int;
     final c = (sums['c'] as num?)?.toInt() ?? 0;
     final w = (sums['w'] as num?)?.toInt() ?? 0;
     return {
@@ -963,6 +986,7 @@ class QuestionRepository {
     final rows = await db.rawQuery('''
       SELECT q.type, COUNT(*) total, COALESCE(SUM(l.is_correct),0) correct
       FROM answer_logs l JOIN questions q ON q.id = l.question_id
+      WHERE q.bank_visible = 1
       GROUP BY q.type
     ''');
     final list = rows.map((r) => Map<String, Object?>.from(r)).toList();
@@ -974,6 +998,7 @@ class QuestionRepository {
     final rows = await db.rawQuery('''
       SELECT q.chapter, COUNT(*) total, COALESCE(SUM(l.is_correct),0) correct
       FROM answer_logs l JOIN questions q ON q.id = l.question_id
+      WHERE q.bank_visible = 1
       GROUP BY q.chapter ORDER BY total DESC LIMIT 20
     ''');
     return rows.map((r) => Map<String, Object?>.from(r)).toList();

@@ -221,6 +221,8 @@ String typeLabelOf(String type) {
       return '解答';
     case 'short':
       return '简答';
+    case 'essay':
+      return '作文';
     default:
       return type;
   }
@@ -888,7 +890,7 @@ class _PracticeTabState extends State<PracticeTab> {
         border: Border.all(color: theme.colorScheme.outlineVariant.withOpacity(0.5)),
       ),
       child: Row(
-        children: ['职测', '语文', '数学'].map((s) {
+        children: ['职测', '语文', '数学', '英语'].map((s) {
           final selected = _subject == s;
           return Expanded(
             child: GestureDetector(
@@ -1350,7 +1352,7 @@ class _ReviewTabState extends State<ReviewTab> {
   final _repo = QuestionRepository();
   bool _loading = true;
   int _due = 0;
-  final Map<String, int> _bySubject = {'语文': 0, '数学': 0, '职测': 0};
+  final Map<String, int> _bySubject = {'语文': 0, '数学': 0, '职测': 0, '英语': 0};
 
   @override
   void initState() {
@@ -1362,7 +1364,7 @@ class _ReviewTabState extends State<ReviewTab> {
     setState(() => _loading = true);
     final due = await _repo.getDueCount();
     final map = <String, int>{};
-    for (final s in ['语文', '数学', '职测']) {
+    for (final s in ['语文', '数学', '职测', '英语']) {
       map[s] = await _repo.getDueCount(subject: s);
     }
     if (!mounted) return;
@@ -1480,7 +1482,7 @@ class _ReviewTabState extends State<ReviewTab> {
         const SizedBox(height: 12),
         Card(
           child: Column(
-            children: ['语文', '数学', '职测'].map((s) {
+            children: ['语文', '数学', '职测', '英语'].map((s) {
               final count = _bySubject[s] ?? 0;
               return ListTile(
                 leading: Container(
@@ -1533,6 +1535,8 @@ class _ReviewTabState extends State<ReviewTab> {
         return const Color(0xFFEF4444);
       case '数学':
         return const Color(0xFF2563EB);
+      case '英语':
+        return const Color(0xFF0891B2);
       default:
         return const Color(0xFF8B5CF6);
     }
@@ -2219,7 +2223,7 @@ class _SelectTabState extends State<SelectTab> {
 
   @override
   Widget build(BuildContext context) {
-    final subjects = ['全部', '语文', '数学', '职测'];
+    final subjects = ['全部', '语文', '数学', '职测', '英语'];
     final types = ['全部', '单选', '填空', '解答', '简答'];
     final typeKeys = {'单选': 'single', '填空': 'fill', '解答': 'solve', '简答': 'short'};
     final paperOptions = _subject == '全部'
@@ -2518,7 +2522,7 @@ class _WrongBookScreenState extends State<WrongBookScreen> {
             padding: const EdgeInsets.all(12),
             child: Wrap(
               spacing: 8,
-              children: ['全部', '语文', '数学', '职测']
+              children: ['全部', '语文', '数学', '职测', '英语']
                   .map((s) => ChoiceChip(
                         label: Text(s),
                         selected: _subject == s,
