@@ -1,0 +1,1299 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:math';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart' show rootBundle;
+import 'package:http/http.dart' as http;
+import 'package:path/path.dart' as p;
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:sqflite/sqflite.dart';
+
+// ---------------------------------------------------------------------------
+// 设置
+// ---------------------------------------------------------------------------
+class AppState extends ChangeNotifier {
+  bool darkMode = false;
+  bool shuffleOptions = false;
+  String aiBaseUrl = '';
+  String aiApiKey = '';
+  String aiModel = '';
+  SharedPreferences? _prefs;
+
+  Future<void> load() async {
+    _prefs = await SharedPreferences.getInstance();
+    darkMode = _prefs?.getBool('darkMode') ?? false;
+    shuffleOptions = _prefs?.getBool('shuffleOptions') ?? false;
+    aiBaseUrl = _prefs?.getString('aiBaseUrl') ?? '';
+    aiApiKey = _prefs?.getString('aiApiKey') ?? '';
+    aiModel = _prefs?.getString('aiModel') ?? '';
+    aiBaseUrl = aiBaseUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    // 兼容旧版本误填的模型名 “deepseek”，DeepSeek 官方接口支持的是 deepseek-flash / deepseek-v4-pro。
+    if (aiModel == 'deepseek' && aiBaseUrl.contains('deepseek')) {
+      aiModel = 'deepseek-flash';
+      await _prefs?.setString('aiModel', aiModel);
+    }
+  }
+
+  Future<void> setDarkMode(bool v) async {
+    darkMode = v;
+    notifyListeners();
+    await _prefs?.setBool('darkMode', v);
+  }
+
+  Future<void> setShuffleOptions(bool v) async {
+    shuffleOptions = v;
+    notifyListeners();
+    await _prefs?.setBool('shuffleOptions', v);
+  }
+
+  Future<void> setAiConfig(String baseUrl, String apiKey, String model) async {
+    aiBaseUrl = baseUrl.trim();
+    aiApiKey = apiKey.trim();
+    aiModel = model.trim();
+    notifyListeners();
+    await _prefs?.setString('aiBaseUrl', aiBaseUrl);
+    await _prefs?.setString('aiApiKey', aiApiKey);
+    await _prefs?.setString('aiModel', aiModel);
+  }
+
+  bool get aiConfigured =>
+      aiBaseUrl.trim().isNotEmpty && aiApiKey.trim().isNotEmpty && aiModel.trim().isNotEmpty;
+}
+
+// ---------------------------------------------------------------------------
+// 模型
+// ---------------------------------------------------------------------------
+class QuestionOption {
+  final String key;
+  final String text;
+  const QuestionOption({required this.key, required this.text});
+}
+
+class Question {
+  final String id;
+  final String subject;
+  final String paperId;
+  final String paperName;
+  final int paperOrder;
+  final String type;
+  final String typeLabel;
+  final String stem;
+  final String? material;
+  final List<QuestionOption> options;
+  final String answer;
+  final List<String> acceptedAnswers;
+  final String explanation;
+  final String? imagePath;
+  final List<String> imagePaths;
+  final String chapter;
+  final String topic;
+  final int points;
+  final String answerType;
+  final String gradingMode;
+  final bool isAutoGradable;
+  final bool isOriginal;
+  final String? supplementNote;
+  final String confidence;
+  final String? note;
+  final String source;
+  final int year;
+  final String sourceUrl;
+
+  const Question({
+    required this.id,
+    required this.subject,
+    required this.paperId,
+    required this.paperName,
+    required this.paperOrder,
+    required this.type,
+    required this.typeLabel,
+    required this.stem,
+    this.material,
+    required this.options,
+    required this.answer,
+    required this.acceptedAnswers,
+    required this.explanation,
+    this.imagePath,
+    required this.imagePaths,
+    required this.chapter,
+    required this.topic,
+    required this.points,
+    required this.answerType,
+    required this.gradingMode,
+    required this.isAutoGradable,
+    required this.isOriginal,
+    this.supplementNote,
+    required this.confidence,
+    this.note,
+    required this.source,
+    required this.year,
+    required this.sourceUrl,
+  });
+
+  bool get isSubjective => type == 'short' || type == 'solve';
+  bool get isMultiple => type == 'multiple';
+  bool get isChoice => type == 'single' || type == 'multiple' || type == 'judge';
+
+  factory Question.fromMap(Map<String, Object?> m) {
+    final options = <QuestionOption>[];
+    final rawOptions = m['options_json'];
+    if (rawOptions is String && rawOptions.isNotEmpty) {
+      final list = jsonDecode(rawOptions) as List;
+      for (final e in list) {
+        final map = Map<String, dynamic>.from(e as Map);
+        options.add(QuestionOption(key: map['key'].toString(), text: map['text'].toString()));
+      }
+    }
+    List<String> strings(dynamic v) {
+      if (v is! String || v.isEmpty) return [];
+      return (jsonDecode(v) as List).map((e) => e.toString()).toList();
+    }
+
+    return Question(
+      id: m['id'] as String,
+      subject: (m['subject'] ?? '') as String,
+      paperId: (m['paper_id'] ?? '') as String,
+      paperName: (m['paper_name'] ?? '') as String,
+      paperOrder: (m['paper_order'] as num?)?.toInt() ?? 0,
+      type: (m['type'] ?? 'single') as String,
+      typeLabel: (m['type_label'] ?? '') as String,
+      stem: (m['stem'] ?? '') as String,
+      material: m['material'] as String?,
+      options: options,
+      answer: (m['answer'] ?? '') as String,
+      acceptedAnswers: strings(m['accepted_answers_json']),
+      explanation: (m['explanation'] ?? '') as String,
+      imagePath: m['image_path'] as String?,
+      imagePaths: strings(m['image_paths_json']),
+      chapter: (m['chapter'] ?? '') as String,
+      topic: (m['topic'] ?? '') as String,
+      points: (m['points'] as num?)?.toInt() ?? 0,
+      answerType: (m['answer_type'] ?? 'key') as String,
+      gradingMode: (m['grading_mode'] ?? 'auto') as String,
+      isAutoGradable: ((m['is_auto_gradable'] as num?)?.toInt() ?? 0) == 1,
+      isOriginal: ((m['is_original'] as num?)?.toInt() ?? 1) == 1,
+      supplementNote: m['supplement_note'] as String?,
+      confidence: (m['confidence'] ?? 'high') as String,
+      note: m['note'] as String?,
+      source: (m['source'] ?? '') as String,
+      year: (m['year'] as num?)?.toInt() ?? 0,
+      sourceUrl: (m['source_url'] ?? '') as String,
+    );
+  }
+}
+
+class Paper {
+  final String id;
+  final String subject;
+  final String name;
+  final String school;
+  final int year;
+  final String? paperGroupId;
+  final int officialQuestionCount;
+  final int includedQuestionCount;
+  final int officialTotalScore;
+  final int includedTotalScore;
+  final int? durationMinutes;
+  final int? groupDurationMinutes;
+  final bool isComplete;
+  final int supplementCount;
+  final int originalCount;
+  final bool hasSupplements;
+  final String sourceUrl;
+  final String notes;
+  final int sortOrder;
+
+  const Paper({
+    required this.id,
+    required this.subject,
+    required this.name,
+    required this.school,
+    required this.year,
+    this.paperGroupId,
+    required this.officialQuestionCount,
+    required this.includedQuestionCount,
+    required this.officialTotalScore,
+    required this.includedTotalScore,
+    this.durationMinutes,
+    this.groupDurationMinutes,
+    required this.isComplete,
+    required this.supplementCount,
+    required this.originalCount,
+    required this.hasSupplements,
+    required this.sourceUrl,
+    required this.notes,
+    required this.sortOrder,
+  });
+
+  factory Paper.fromMap(Map<String, Object?> m) => Paper(
+        id: m['id'] as String,
+        subject: (m['subject'] ?? '') as String,
+        name: (m['name'] ?? '') as String,
+        school: (m['school'] ?? '') as String,
+        year: (m['year'] as num?)?.toInt() ?? 0,
+        paperGroupId: m['paper_group_id'] as String?,
+        officialQuestionCount: (m['official_question_count'] as num?)?.toInt() ?? 0,
+        includedQuestionCount: (m['included_question_count'] as num?)?.toInt() ?? 0,
+        officialTotalScore: (m['official_total_score'] as num?)?.toInt() ?? 0,
+        includedTotalScore: (m['included_total_score'] as num?)?.toInt() ?? 0,
+        durationMinutes: (m['duration_minutes'] as num?)?.toInt(),
+        groupDurationMinutes: (m['group_duration_minutes'] as num?)?.toInt(),
+        isComplete: ((m['is_complete'] as num?)?.toInt() ?? 0) == 1,
+        supplementCount: (m['supplement_count'] as num?)?.toInt() ?? 0,
+        originalCount: (m['original_count'] as num?)?.toInt() ?? 0,
+        hasSupplements: ((m['has_supplements'] as num?)?.toInt() ?? 0) == 1,
+        sourceUrl: (m['source_url'] ?? '') as String,
+        notes: (m['notes'] ?? '') as String,
+        sortOrder: (m['sort_order'] as num?)?.toInt() ?? 0,
+      );
+}
+
+// ---------------------------------------------------------------------------
+// 数据库
+// ---------------------------------------------------------------------------
+class DatabaseHelper {
+  DatabaseHelper._();
+  static final DatabaseHelper instance = DatabaseHelper._();
+  Database? _db;
+
+  Future<Database> get database async {
+    if (_db != null) return _db!;
+    final dir = await getDatabasesPath();
+    final path = p.join(dir, 'henan_danzhao.db');
+    _db = await openDatabase(
+      path,
+      version: 1,
+      onCreate: (db, version) async {
+        await _createTables(db);
+      },
+    );
+    await _seedIfNeeded(_db!);
+    return _db!;
+  }
+
+  Future<void> _createTables(Database db) async {
+    final sql = <String>[
+      '''CREATE TABLE IF NOT EXISTS subjects (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, sort_order INTEGER NOT NULL
+      )''',
+      '''CREATE TABLE IF NOT EXISTS papers (
+        id TEXT PRIMARY KEY, subject TEXT NOT NULL, name TEXT NOT NULL, school TEXT,
+        year INTEGER, paper_group_id TEXT,
+        official_question_count INTEGER, included_question_count INTEGER,
+        official_total_score INTEGER, included_total_score INTEGER,
+        duration_minutes INTEGER, group_duration_minutes INTEGER,
+        is_complete INTEGER NOT NULL DEFAULT 0,
+        supplement_count INTEGER NOT NULL DEFAULT 0,
+        original_count INTEGER NOT NULL DEFAULT 0,
+        has_supplements INTEGER NOT NULL DEFAULT 0,
+        source_url TEXT, notes TEXT, sort_order INTEGER
+      )''',
+      '''CREATE TABLE IF NOT EXISTS questions (
+        id TEXT PRIMARY KEY, subject TEXT NOT NULL, paper_id TEXT NOT NULL,
+        paper_name TEXT NOT NULL, paper_order INTEGER NOT NULL,
+        type TEXT NOT NULL, type_label TEXT, stem TEXT NOT NULL, material TEXT,
+        options_json TEXT NOT NULL, answer TEXT NOT NULL, accepted_answers_json TEXT,
+        explanation TEXT, image_path TEXT, image_paths_json TEXT,
+        chapter TEXT, topic TEXT, points INTEGER NOT NULL DEFAULT 0,
+        answer_type TEXT, grading_mode TEXT,
+        is_auto_gradable INTEGER NOT NULL DEFAULT 0,
+        is_original INTEGER NOT NULL DEFAULT 1,
+        supplement_note TEXT, confidence TEXT, note TEXT, source TEXT,
+        year INTEGER, source_url TEXT, content_hash TEXT
+      )''',
+      '''CREATE TABLE IF NOT EXISTS user_question_state (
+        question_id TEXT PRIMARY KEY, subject TEXT NOT NULL,
+        seen_count INTEGER NOT NULL DEFAULT 0,
+        correct_count INTEGER NOT NULL DEFAULT 0,
+        wrong_count INTEGER NOT NULL DEFAULT 0,
+        is_favorite INTEGER NOT NULL DEFAULT 0,
+        is_wrong_active INTEGER NOT NULL DEFAULT 0,
+        last_answer TEXT, last_answered_at TEXT,
+        last_review_at TEXT, next_review_at TEXT,
+        interval_index INTEGER NOT NULL DEFAULT -1,
+        correct_streak INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT
+      )''',
+      '''CREATE TABLE IF NOT EXISTS answer_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        question_id TEXT NOT NULL, mode TEXT NOT NULL, paper_id TEXT,
+        user_answer TEXT, is_correct INTEGER, answered_at TEXT, duration_ms INTEGER
+      )''',
+      '''CREATE TABLE IF NOT EXISTS paper_sessions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, paper_id TEXT NOT NULL,
+        started_at TEXT, updated_at TEXT, finished_at TEXT,
+        current_index INTEGER NOT NULL DEFAULT 0,
+        answers_json TEXT, marked_json TEXT,
+        status TEXT NOT NULL DEFAULT 'doing',
+        score INTEGER, correct_count INTEGER, total_count INTEGER
+      )''',
+      'CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)',
+      'CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT)',
+      'CREATE INDEX IF NOT EXISTS idx_questions_subject ON questions(subject)',
+      'CREATE INDEX IF NOT EXISTS idx_questions_paper ON questions(paper_id, paper_order)',
+      'CREATE INDEX IF NOT EXISTS idx_questions_type ON questions(type)',
+      'CREATE INDEX IF NOT EXISTS idx_questions_chapter ON questions(chapter, topic)',
+      'CREATE INDEX IF NOT EXISTS idx_uqs_next_review ON user_question_state(next_review_at)',
+      'CREATE INDEX IF NOT EXISTS idx_uqs_wrong ON user_question_state(is_wrong_active)',
+      'CREATE INDEX IF NOT EXISTS idx_uqs_favorite ON user_question_state(is_favorite)',
+      'CREATE INDEX IF NOT EXISTS idx_logs_question ON answer_logs(question_id)',
+      'CREATE INDEX IF NOT EXISTS idx_sessions_paper ON paper_sessions(paper_id, status)',
+    ];
+    for (final s in sql) {
+      await db.execute(s);
+    }
+  }
+
+  Future<void> _seedIfNeeded(Database db) async {
+    final rows = await db.query('app_meta', where: 'key = ?', whereArgs: ['seed_version']);
+    final ver = rows.isEmpty ? null : rows.first['value'];
+    if (ver == '2') return;
+    await _seed(db);
+  }
+
+  Future<void> _seed(Database db) async {
+    final subjectsJson = jsonDecode(await rootBundle.loadString('assets/data/subjects.json')) as Map<String, dynamic>;
+    final papersJson = jsonDecode(await rootBundle.loadString('assets/data/papers.json')) as Map<String, dynamic>;
+    final questionsJson = jsonDecode(await rootBundle.loadString('assets/data/questions.json')) as Map<String, dynamic>;
+    final subjects = subjectsJson['subjects'] as List;
+    final papers = papersJson['papers'] as List;
+    final questions = questionsJson['questions'] as List;
+
+    await db.transaction((txn) async {
+      await txn.delete('questions');
+      await txn.delete('papers');
+      await txn.delete('subjects');
+      for (final s in subjects) {
+        final m = Map<String, dynamic>.from(s as Map);
+        await txn.insert('subjects', {
+          'id': m['id'],
+          'name': m['name'],
+          'sort_order': m['sort_order'],
+        });
+      }
+      for (final pItem in papers) {
+        final m = Map<String, dynamic>.from(pItem as Map);
+        await txn.insert('papers', {
+          'id': m['id'],
+          'subject': m['subject'],
+          'name': m['name'],
+          'school': m['school'],
+          'year': m['year'],
+          'paper_group_id': m['paper_group_id'],
+          'official_question_count': m['official_question_count'],
+          'included_question_count': m['included_question_count'],
+          'official_total_score': m['official_total_score'],
+          'included_total_score': m['included_total_score'],
+          'duration_minutes': m['duration_minutes'],
+          'group_duration_minutes': m['group_duration_minutes'],
+          'is_complete': m['is_complete'] == true ? 1 : 0,
+          'supplement_count': m['supplement_count'] ?? 0,
+          'original_count': m['original_count'] ?? 0,
+          'has_supplements': m['has_supplements'] == true ? 1 : 0,
+          'source_url': m['source_url'],
+          'notes': m['notes'],
+          'sort_order': m['sort_order'],
+        });
+      }
+      for (final qItem in questions) {
+        final m = Map<String, dynamic>.from(qItem as Map);
+        await txn.insert('questions', {
+          'id': m['id'],
+          'subject': m['subject'],
+          'paper_id': m['paper_id'],
+          'paper_name': m['paper_name'],
+          'paper_order': m['paper_order'],
+          'type': m['type'],
+          'type_label': m['type_label'],
+          'stem': m['stem'],
+          'material': m['material'],
+          'options_json': jsonEncode(m['options'] ?? []),
+          'answer': m['answer'],
+          'accepted_answers_json': jsonEncode(m['accepted_answers'] ?? []),
+          'explanation': m['explanation'],
+          'image_path': m['image_path'],
+          'image_paths_json': jsonEncode(m['image_paths'] ?? []),
+          'chapter': m['chapter'],
+          'topic': m['topic'],
+          'points': m['points'],
+          'answer_type': m['answer_type'],
+          'grading_mode': m['grading_mode'],
+          'is_auto_gradable': m['is_auto_gradable'] == true ? 1 : 0,
+          'is_original': m['is_original'] == true ? 1 : 0,
+          'supplement_note': m['supplement_note'],
+          'confidence': m['confidence'],
+          'note': m['note'],
+          'source': m['source'],
+          'year': m['year'],
+          'source_url': m['source_url'],
+          'content_hash': m['content_hash'],
+        });
+      }
+      await txn.insert('app_meta', {'key': 'seed_version', 'value': '2'},
+          conflictAlgorithm: ConflictAlgorithm.replace);
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 判分
+// ---------------------------------------------------------------------------
+class Grader {
+  static String normalizeFill(String s) {
+    return s
+        .trim()
+        .toLowerCase()
+        .replaceAll(RegExp(r'\s+'), '')
+        .replaceAll('，', ',')
+        .replaceAll('（', '(')
+        .replaceAll('）', ')')
+        .replaceAll('－', '-')
+        .replaceAll('−', '-');
+  }
+
+  static String normalizeLetters(String s) {
+    final letters = s.toUpperCase().replaceAll(RegExp(r'[^A-Z]'), '').split('')..sort();
+    return letters.join();
+  }
+
+  static bool check(Question q, String userAnswer) {
+    switch (q.type) {
+      case 'single':
+        return userAnswer.trim().toUpperCase() == q.answer.trim().toUpperCase();
+      case 'multiple':
+        return normalizeLetters(userAnswer) == normalizeLetters(q.answer);
+      case 'judge':
+        return userAnswer.trim() == q.answer.trim();
+      case 'fill':
+        final u = normalizeFill(userAnswer);
+        final list = q.acceptedAnswers.isEmpty ? [q.answer] : q.acceptedAnswers;
+        return list.any((a) => normalizeFill(a) == u);
+      default:
+        return false;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// AI
+// ---------------------------------------------------------------------------
+class AiNotConfiguredException implements Exception {
+  @override
+  String toString() => 'AI 未配置';
+}
+
+class AiGrade {
+  final bool correct;
+  final String feedback;
+  const AiGrade({required this.correct, required this.feedback});
+}
+
+class AiService {
+  final AppState app;
+  AiService(this.app);
+
+  Uri get _uri {
+    var base = app.aiBaseUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    if (base.endsWith('/chat/completions')) {
+      return Uri.parse(base);
+    }
+    return Uri.parse('$base/chat/completions');
+  }
+
+  Map<String, String> get _headers => {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer ${app.aiApiKey.trim()}',
+      };
+
+  String _optionsText(Question q) {
+    return q.options.map((o) => '${o.key}. ${o.text}').join('\n');
+  }
+
+  String _questionText(Question q) {
+    final buffer = StringBuffer();
+    buffer.writeln('科目：${q.subject}');
+    buffer.writeln('题型：${q.typeLabel}');
+    if (q.material != null && q.material!.isNotEmpty) {
+      buffer.writeln('材料：${q.material}');
+    }
+    buffer.writeln('题干：${q.stem}');
+    if (q.options.isNotEmpty) buffer.writeln('选项：\n${_optionsText(q)}');
+    buffer.writeln('正确答案/参考答案：${q.answer}');
+    buffer.writeln('现有解析：${q.explanation}');
+    return buffer.toString();
+  }
+
+  Stream<String> explain(Question q) async* {
+    if (!app.aiConfigured) throw AiNotConfiguredException();
+    final client = http.Client();
+    try {
+      final body = jsonEncode({
+        'model': app.aiModel.trim(),
+        'stream': true,
+        'temperature': 0.4,
+        'messages': [
+          {
+            'role': 'system',
+            'content': '你是河南单招考试辅导老师。请用简洁易懂的中文讲解题目：先给出答案，再解释为什么，指出易错点。不要编造题目信息。',
+          },
+          {'role': 'user', 'content': _questionText(q)},
+        ],
+      });
+      final req = http.Request('POST', _uri)
+        ..headers.addAll(_headers)
+        ..body = body;
+      final resp = await client.send(req).timeout(const Duration(seconds: 90));
+      if (resp.statusCode != 200) {
+        final text = await resp.stream.bytesToString();
+        throw Exception('AI 请求失败（${resp.statusCode}）：${text.substring(0, min(text.length, 300))}');
+      }
+      final contentType = resp.headers['content-type'] ?? '';
+      if (!contentType.contains('text/event-stream')) {
+        final text = await resp.stream.bytesToString();
+        final data = jsonDecode(text) as Map<String, dynamic>;
+        final content = data['choices']?[0]?['message']?['content']?.toString() ?? '';
+        if (content.isNotEmpty) yield content;
+        return;
+      }
+      var buffer = '';
+      await for (final chunk in resp.stream.transform(utf8.decoder)) {
+        buffer += chunk;
+        final lines = buffer.split('\n');
+        buffer = lines.removeLast();
+        for (final line in lines) {
+          final t = line.trim();
+          if (!t.startsWith('data:')) continue;
+          final payload = t.substring(5).trim();
+          if (payload == '[DONE]') return;
+          try {
+            final data = jsonDecode(payload) as Map<String, dynamic>;
+            final content = data['choices']?[0]?['delta']?['content']?.toString() ?? '';
+            if (content.isNotEmpty) yield content;
+          } catch (_) {}
+        }
+      }
+    } finally {
+      client.close();
+    }
+  }
+
+  Future<AiGrade> grade(Question q, String userAnswer) async {
+    if (!app.aiConfigured) throw AiNotConfiguredException();
+    final prompt = '''你是河南单招考试阅卷老师。请判断学生答案是否正确。
+只输出 JSON，不要输出其他文字，格式：
+{"correct": true, "feedback": "简短评语"}
+题目：
+${_questionText(q)}
+学生答案：$userAnswer
+''';
+    final body = jsonEncode({
+      'model': app.aiModel.trim(),
+      'stream': false,
+      'temperature': 0.1,
+      'messages': [
+        {'role': 'system', 'content': '你是严谨的阅卷老师。只输出指定 JSON。'},
+        {'role': 'user', 'content': prompt},
+      ],
+    });
+    final resp = await http
+        .post(_uri, headers: _headers, body: body)
+        .timeout(const Duration(seconds: 120));
+    if (resp.statusCode != 200) {
+      throw Exception('AI 判分失败（${resp.statusCode}）');
+    }
+    final data = jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
+    final content = data['choices']?[0]?['message']?['content']?.toString() ?? '';
+    final start = content.indexOf('{');
+    final end = content.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      try {
+        final m = jsonDecode(content.substring(start, end + 1)) as Map<String, dynamic>;
+        return AiGrade(
+          correct: m['correct'] == true || m['correct'] == 'true',
+          feedback: m['feedback']?.toString() ?? '',
+        );
+      } catch (_) {}
+    }
+    return AiGrade(
+      correct: content.contains('正确') || content.toLowerCase().contains('true'),
+      feedback: content,
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 仓储
+// ---------------------------------------------------------------------------
+class QuestionRepository {
+  Future<Database> get _db => DatabaseHelper.instance.database;
+
+  Future<List<Paper>> getPapers({String? subject}) async {
+    final db = await _db;
+    final rows = await db.query(
+      'papers',
+      where: subject == null ? null : 'subject = ?',
+      whereArgs: subject == null ? null : [subject],
+      orderBy: 'sort_order ASC',
+    );
+    return rows.map(Paper.fromMap).toList();
+  }
+
+  Future<Paper?> getPaper(String id) async {
+    final db = await _db;
+    final rows = await db.query('papers', where: 'id = ?', whereArgs: [id], limit: 1);
+    if (rows.isEmpty) return null;
+    return Paper.fromMap(rows.first);
+  }
+
+  Future<List<Question>> getQuestions({
+    String? subject,
+    String? paperId,
+    String? type,
+    bool wrongOnly = false,
+    bool favoriteOnly = false,
+    bool unseenOnly = false,
+  }) async {
+    final db = await _db;
+    final where = <String>['1 = 1'];
+    final args = <Object?>[];
+    if (subject != null) {
+      where.add('q.subject = ?');
+      args.add(subject);
+    }
+    if (paperId != null) {
+      where.add('q.paper_id = ?');
+      args.add(paperId);
+    }
+    if (type != null) {
+      where.add('q.type = ?');
+      args.add(type);
+    }
+    if (wrongOnly) where.add('s.is_wrong_active = 1');
+    if (favoriteOnly) where.add('s.is_favorite = 1');
+    if (unseenOnly) where.add('(s.seen_count IS NULL OR s.seen_count = 0)');
+    final sql = '''
+      SELECT q.* FROM questions q
+      LEFT JOIN user_question_state s ON s.question_id = q.id
+      WHERE ${where.join(' AND ')}
+      ORDER BY q.paper_id, q.paper_order
+    ''';
+    final rows = await db.rawQuery(sql, args);
+    return rows.map(Question.fromMap).toList();
+  }
+
+  Future<List<Question>> getQuestionsForPaper(String paperId) =>
+      getQuestions(paperId: paperId);
+
+  Future<Map<String, Map<String, Object?>>> getAllStates() async {
+    final db = await _db;
+    final rows = await db.query('user_question_state');
+    final map = <String, Map<String, Object?>>{};
+    for (final r in rows) {
+      map[r['question_id'] as String] = Map<String, Object?>.from(r);
+    }
+    return map;
+  }
+
+  Future<int> getDueCount({String? subject, bool wrongOnly = false, bool favoriteOnly = false}) async {
+    final db = await _db;
+    final where = <String>['s.seen_count > 0', 's.next_review_at IS NOT NULL', 's.next_review_at <= ?'];
+    final args = <Object?>[DateTime.now().toUtc().toIso8601String()];
+    if (subject != null) {
+      where.add('s.subject = ?');
+      args.add(subject);
+    }
+    if (wrongOnly) where.add('s.is_wrong_active = 1');
+    if (favoriteOnly) where.add('s.is_favorite = 1');
+    final rows = await db.rawQuery(
+      'SELECT COUNT(*) AS c FROM user_question_state s WHERE ${where.join(' AND ')}',
+      args,
+    );
+    return (rows.first['c'] as num?)?.toInt() ?? 0;
+  }
+
+  Future<void> _ensureState(String questionId, String subject) async {
+    final db = await _db;
+    final rows = await db.query('user_question_state',
+        where: 'question_id = ?', whereArgs: [questionId], limit: 1);
+    if (rows.isEmpty) {
+      await db.insert('user_question_state', {
+        'question_id': questionId,
+        'subject': subject,
+        'seen_count': 0,
+        'correct_count': 0,
+        'wrong_count': 0,
+        'is_favorite': 0,
+        'is_wrong_active': 0,
+        'interval_index': -1,
+        'correct_streak': 0,
+        'updated_at': DateTime.now().toUtc().toIso8601String(),
+      });
+    }
+  }
+
+  Future<void> setFavorite(Question q, bool value) async {
+    await _ensureState(q.id, q.subject);
+    final db = await _db;
+    await db.update('user_question_state', {'is_favorite': value ? 1 : 0},
+        where: 'question_id = ?', whereArgs: [q.id]);
+  }
+
+  Future<void> setWrongActive(Question q, bool value) async {
+    await _ensureState(q.id, q.subject);
+    final db = await _db;
+    await db.update('user_question_state', {'is_wrong_active': value ? 1 : 0},
+        where: 'question_id = ?', whereArgs: [q.id]);
+  }
+
+  Future<void> recordAnswer(Question q, bool correct, String userAnswer, String mode,
+      {String? paperId}) async {
+    await _ensureState(q.id, q.subject);
+    final db = await _db;
+    final rows = await db.query('user_question_state',
+        where: 'question_id = ?', whereArgs: [q.id], limit: 1);
+    final s = rows.first;
+    final now = DateTime.now().toUtc();
+    final nowIso = now.toIso8601String();
+    var intervalIndex = (s['interval_index'] as num?)?.toInt() ?? -1;
+    final oldStreak = (s['correct_streak'] as num?)?.toInt() ?? 0;
+    var streak = oldStreak;
+    String nextReview;
+    if (correct) {
+      intervalIndex = (intervalIndex + 1).clamp(0, 4).toInt();
+      final days = [1, 3, 7, 15, 30][intervalIndex];
+      nextReview = now.add(Duration(days: days)).toIso8601String();
+      streak = oldStreak + 1;
+    } else {
+      intervalIndex = 0;
+      nextReview = now.add(const Duration(days: 1)).toIso8601String();
+      streak = 0;
+    }
+    final seen = ((s['seen_count'] as num?)?.toInt() ?? 0) + 1;
+    final correctCount = ((s['correct_count'] as num?)?.toInt() ?? 0) + (correct ? 1 : 0);
+    final wrongCount = ((s['wrong_count'] as num?)?.toInt() ?? 0) + (correct ? 0 : 1);
+    await db.update(
+      'user_question_state',
+      {
+        'seen_count': seen,
+        'correct_count': correctCount,
+        'wrong_count': wrongCount,
+        'is_wrong_active': correct
+            ? ((s['is_wrong_active'] as num?)?.toInt() ?? 0)
+            : 1,
+        'last_answer': userAnswer,
+        'last_answered_at': nowIso,
+        'last_review_at': nowIso,
+        'next_review_at': nextReview,
+        'interval_index': intervalIndex,
+        'correct_streak': streak,
+        'updated_at': nowIso,
+      },
+      where: 'question_id = ?',
+      whereArgs: [q.id],
+    );
+    await db.insert('answer_logs', {
+      'question_id': q.id,
+      'mode': mode,
+      'paper_id': paperId,
+      'user_answer': userAnswer,
+      'is_correct': correct ? 1 : 0,
+      'answered_at': nowIso,
+      'duration_ms': 0,
+    });
+  }
+
+  Future<Map<String, Object?>> getOverallStats() async {
+    final db = await _db;
+    final totalQ = (await db.rawQuery('SELECT COUNT(*) c FROM questions')).first['c'] as int;
+    final seenQ = (await db.rawQuery(
+            'SELECT COUNT(*) c FROM user_question_state WHERE seen_count > 0'))
+        .first['c'] as int;
+    final sums = (await db.rawQuery(
+            'SELECT COALESCE(SUM(correct_count),0) c, COALESCE(SUM(wrong_count),0) w FROM user_question_state'))
+        .first;
+    final wrongActive = (await db.rawQuery(
+            'SELECT COUNT(*) c FROM user_question_state WHERE is_wrong_active = 1'))
+        .first['c'] as int;
+    final favorites = (await db.rawQuery(
+            'SELECT COUNT(*) c FROM user_question_state WHERE is_favorite = 1'))
+        .first['c'] as int;
+    final logs = (await db.rawQuery('SELECT COUNT(*) c FROM answer_logs')).first['c'] as int;
+    final c = (sums['c'] as num?)?.toInt() ?? 0;
+    final w = (sums['w'] as num?)?.toInt() ?? 0;
+    return {
+      'totalQuestions': totalQ,
+      'seenQuestions': seenQ,
+      'correct': c,
+      'wrong': w,
+      'wrongActive': wrongActive,
+      'favorites': favorites,
+      'answerCount': logs,
+      'accuracy': (c + w) == 0 ? 0.0 : c / (c + w),
+    };
+  }
+
+  Future<Map<String, List<Map<String, Object?>>>> getTypeStats() async {
+    final db = await _db;
+    final rows = await db.rawQuery('''
+      SELECT q.type, COUNT(*) total, COALESCE(SUM(l.is_correct),0) correct
+      FROM answer_logs l JOIN questions q ON q.id = l.question_id
+      GROUP BY q.type
+    ''');
+    final list = rows.map((r) => Map<String, Object?>.from(r)).toList();
+    return {'rows': list};
+  }
+
+  Future<List<Map<String, Object?>>> getChapterStats() async {
+    final db = await _db;
+    final rows = await db.rawQuery('''
+      SELECT q.chapter, COUNT(*) total, COALESCE(SUM(l.is_correct),0) correct
+      FROM answer_logs l JOIN questions q ON q.id = l.question_id
+      GROUP BY q.chapter ORDER BY total DESC LIMIT 20
+    ''');
+    return rows.map((r) => Map<String, Object?>.from(r)).toList();
+  }
+
+  Future<List<Map<String, Object?>>> getPaperHistory() async {
+    final db = await _db;
+    final rows = await db.rawQuery('''
+      SELECT ps.*, p.name AS paper_name, p.subject AS subject, p.official_total_score AS full_score
+      FROM paper_sessions ps JOIN papers p ON p.id = ps.paper_id
+      WHERE ps.status = 'submitted'
+      ORDER BY ps.finished_at DESC
+    ''');
+    return rows.map((r) => Map<String, Object?>.from(r)).toList();
+  }
+
+  Future<Map<String, Object?>?> getActiveSession(String paperId) async {
+    final db = await _db;
+    final rows = await db.query('paper_sessions',
+        where: 'paper_id = ? AND status = ?',
+        whereArgs: [paperId, 'doing'],
+        orderBy: 'id DESC',
+        limit: 1);
+    if (rows.isEmpty) return null;
+    return Map<String, Object?>.from(rows.first);
+  }
+
+  Future<int> createSession(String paperId) async {
+    final db = await _db;
+    final now = DateTime.now().toUtc().toIso8601String();
+    return db.insert('paper_sessions', {
+      'paper_id': paperId,
+      'started_at': now,
+      'updated_at': now,
+      'current_index': 0,
+      'answers_json': '{}',
+      'marked_json': '[]',
+      'status': 'doing',
+    });
+  }
+
+  Future<void> updateSession(int id,
+      {required int currentIndex, required Map<String, String> answers, required Set<String> marked}) async {
+    final db = await _db;
+    await db.update(
+      'paper_sessions',
+      {
+        'current_index': currentIndex,
+        'answers_json': jsonEncode(answers),
+        'marked_json': jsonEncode(marked.toList()),
+        'updated_at': DateTime.now().toUtc().toIso8601String(),
+      },
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+  }
+
+  Future<void> finishSession(int id, int score, int correct, int total) async {
+    final db = await _db;
+    await db.update(
+      'paper_sessions',
+      {
+        'status': 'submitted',
+        'finished_at': DateTime.now().toUtc().toIso8601String(),
+        'score': score,
+        'correct_count': correct,
+        'total_count': total,
+        'updated_at': DateTime.now().toUtc().toIso8601String(),
+      },
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+  }
+
+  Future<int?> getBestScore(String paperId) async {
+    final db = await _db;
+    final rows = await db.rawQuery(
+      'SELECT MAX(score) s FROM paper_sessions WHERE paper_id = ? AND status = ?',
+      [paperId, 'submitted'],
+    );
+    final v = rows.first['s'];
+    return v == null ? null : (v as num).toInt();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 刷题控制器
+// ---------------------------------------------------------------------------
+class PracticeController extends ChangeNotifier {
+  final QuestionRepository repo;
+  final AppState app;
+  final String mode;
+  final String? subject;
+  final String? paperId;
+  final String? type;
+
+  List<Question> queue = [];
+  List<QuestionOption> displayOptions = [];
+  int index = 0;
+  Question? current;
+  bool loading = true;
+  bool answered = false;
+  bool? lastCorrect;
+  String? lastUserAnswer;
+  String? aiFeedback;
+  bool aiLoading = false;
+  bool awaitingSelfAssessment = false;
+  bool finished = false;
+  bool currentFavorite = false;
+  int correctCount = 0;
+  int answeredCount = 0;
+
+  PracticeController({
+    required this.repo,
+    required this.app,
+    required this.mode,
+    this.subject,
+    this.paperId,
+    this.type,
+  });
+
+  Future<void> start() async {
+    loading = true;
+    finished = false;
+    notifyListeners();
+    List<Question> base;
+    if (mode == 'wrong') {
+      base = await repo.getQuestions(subject: subject, paperId: paperId, type: type, wrongOnly: true);
+    } else if (mode == 'favorite') {
+      base = await repo.getQuestions(subject: subject, paperId: paperId, type: type, favoriteOnly: true);
+    } else if (mode == 'unseen') {
+      base = await repo.getQuestions(subject: subject, paperId: paperId, type: type, unseenOnly: true);
+    } else {
+      base = await repo.getQuestions(subject: subject, paperId: paperId, type: type);
+    }
+    final states = await repo.getAllStates();
+    final now = DateTime.now().toUtc();
+    final due = <Question>[];
+    final unseen = <Question>[];
+    final others = <Question>[];
+    for (final q in base) {
+      final s = states[q.id];
+      final seen = ((s?['seen_count'] as num?)?.toInt() ?? 0) > 0;
+      if (!seen) {
+        unseen.add(q);
+        continue;
+      }
+      final nr = s?['next_review_at'] as String?;
+      if (nr != null && DateTime.parse(nr).isBefore(now)) {
+        due.add(q);
+      } else {
+        others.add(q);
+      }
+    }
+    due.sort((a, b) {
+      final sa = states[a.id]?['next_review_at'] as String? ?? '';
+      final sb = states[b.id]?['next_review_at'] as String? ?? '';
+      return sa.compareTo(sb);
+    });
+    final random = Random();
+    unseen.shuffle(random);
+    others.shuffle(random);
+    if (mode == 'unseen') {
+      queue = unseen;
+    } else {
+      queue = [...due, ...unseen, ...others];
+    }
+    index = 0;
+    answered = false;
+    lastCorrect = null;
+    lastUserAnswer = null;
+    aiFeedback = null;
+    awaitingSelfAssessment = false;
+    correctCount = 0;
+    answeredCount = 0;
+    finished = queue.isEmpty;
+    current = queue.isEmpty ? null : queue.first;
+    currentFavorite = current == null
+        ? false
+        : ((states[current!.id]?['is_favorite'] as num?)?.toInt() ?? 0) == 1;
+    loading = false;
+    displayOptions = current == null ? [] : _optionsFor(current!);
+    notifyListeners();
+  }
+
+  List<QuestionOption> _optionsFor(Question q) {
+    final list = List<QuestionOption>.from(q.options);
+    if (app.shuffleOptions) list.shuffle(Random(q.id.hashCode));
+    return list;
+  }
+
+  Future<void> submitAnswer(String userAnswer, {bool? selfCorrect}) async {
+    if (answered || current == null) return;
+    final q = current!;
+    bool? correct;
+    aiFeedback = null;
+    if (q.type == 'single' || q.type == 'multiple' || q.type == 'judge' || q.type == 'fill') {
+      correct = Grader.check(q, userAnswer);
+    } else {
+      if (selfCorrect != null) {
+        correct = selfCorrect;
+      } else if (app.aiConfigured) {
+        aiLoading = true;
+        notifyListeners();
+        try {
+          final grade = await AiService(app).grade(q, userAnswer);
+          correct = grade.correct;
+          aiFeedback = grade.feedback;
+        } catch (e) {
+          correct = false;
+          aiFeedback = 'AI 判分失败：$e';
+        }
+        aiLoading = false;
+      } else {
+        awaitingSelfAssessment = true;
+        lastUserAnswer = userAnswer;
+        notifyListeners();
+        return;
+      }
+    }
+    lastUserAnswer = userAnswer;
+    lastCorrect = correct;
+    answered = true;
+    awaitingSelfAssessment = false;
+    await repo.recordAnswer(q, correct, userAnswer, mode, paperId: q.paperId);
+    if (correct) correctCount++;
+    answeredCount++;
+    notifyListeners();
+  }
+
+  Future<void> selfAssess(bool correct) async {
+    if (current == null || lastUserAnswer == null) return;
+    final q = current!;
+    lastCorrect = correct;
+    answered = true;
+    awaitingSelfAssessment = false;
+    await repo.recordAnswer(q, correct, lastUserAnswer!, mode, paperId: q.paperId);
+    if (correct) correctCount++;
+    answeredCount++;
+    notifyListeners();
+  }
+
+  Future<void> toggleFavorite() async {
+    if (current == null) return;
+    currentFavorite = !currentFavorite;
+    await repo.setFavorite(current!, currentFavorite);
+    notifyListeners();
+  }
+
+  void next() {
+    if (index + 1 >= queue.length) {
+      finished = true;
+      notifyListeners();
+      return;
+    }
+    index++;
+    current = queue[index];
+    answered = false;
+    lastCorrect = null;
+    lastUserAnswer = null;
+    aiFeedback = null;
+    awaitingSelfAssessment = false;
+    displayOptions = _optionsFor(current!);
+    notifyListeners();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 试卷控制器
+// ---------------------------------------------------------------------------
+class PaperResult {
+  final Paper paper;
+  final int score;
+  final int totalScore;
+  final int correctCount;
+  final int totalCount;
+  final List<Question> wrongQuestions;
+  final int ungradedCount;
+  const PaperResult({
+    required this.paper,
+    required this.score,
+    required this.totalScore,
+    required this.correctCount,
+    required this.totalCount,
+    required this.wrongQuestions,
+    required this.ungradedCount,
+  });
+}
+
+class PaperController extends ChangeNotifier {
+  final QuestionRepository repo;
+  final AppState app;
+  final Paper paper;
+  List<Question> questions = [];
+  Map<String, String> answers = {};
+  Set<String> marked = {};
+  int index = 0;
+  int? sessionId;
+  bool loading = true;
+  bool submitting = false;
+  bool submitted = false;
+  PaperResult? result;
+
+  PaperController({required this.repo, required this.app, required this.paper});
+
+  Question? get current => index >= 0 && index < questions.length ? questions[index] : null;
+
+  List<QuestionOption> displayOptionsFor(Question q) {
+    final list = List<QuestionOption>.from(q.options);
+    if (app.shuffleOptions) list.shuffle(Random(q.id.hashCode));
+    return list;
+  }
+
+  Future<void> start() async {
+    loading = true;
+    notifyListeners();
+    questions = await repo.getQuestionsForPaper(paper.id);
+    final active = await repo.getActiveSession(paper.id);
+    if (active != null) {
+      sessionId = (active['id'] as num).toInt();
+      index = (active['current_index'] as num?)?.toInt() ?? 0;
+      final a = active['answers_json'] as String?;
+      if (a != null && a.isNotEmpty) {
+        answers = Map<String, String>.from(jsonDecode(a) as Map);
+      }
+      final m = active['marked_json'] as String?;
+      if (m != null && m.isNotEmpty) {
+        marked = Set<String>.from((jsonDecode(m) as List).map((e) => e.toString()));
+      }
+    } else {
+      sessionId = await repo.createSession(paper.id);
+    }
+    if (index >= questions.length) index = 0;
+    loading = false;
+    notifyListeners();
+  }
+
+  Future<void> save() async {
+    if (sessionId == null) return;
+    await repo.updateSession(sessionId!, currentIndex: index, answers: answers, marked: marked);
+  }
+
+  void selectSingle(String key) {
+    if (current == null) return;
+    answers[current!.id] = key;
+    save();
+    notifyListeners();
+  }
+
+  void toggleMultiple(String key) {
+    if (current == null) return;
+    final q = current!;
+    final cur = (answers[q.id] ?? '').toUpperCase().replaceAll(RegExp(r'[^A-Z]'), '').split('')..sort();
+    if (cur.contains(key)) {
+      cur.remove(key);
+    } else {
+      cur.add(key);
+    }
+    cur.sort();
+    answers[q.id] = cur.join();
+    save();
+    notifyListeners();
+  }
+
+  void setText(String text) {
+    if (current == null) return;
+    answers[current!.id] = text;
+    save();
+    notifyListeners();
+  }
+
+  void toggleMark() {
+    if (current == null) return;
+    if (marked.contains(current!.id)) {
+      marked.remove(current!.id);
+    } else {
+      marked.add(current!.id);
+    }
+    save();
+    notifyListeners();
+  }
+
+  void goTo(int i) {
+    if (i < 0 || i >= questions.length) return;
+    index = i;
+    save();
+    notifyListeners();
+  }
+
+  Future<PaperResult?> submit() async {
+    if (submitted || submitting) return result;
+    submitting = true;
+    notifyListeners();
+    final ai = AiService(app);
+    var correctCount = 0;
+    var score = 0;
+    final wrong = <Question>[];
+    var ungraded = 0;
+    for (final q in questions) {
+      final ua = answers[q.id] ?? '';
+      bool correct = false;
+      bool isUngraded = false;
+      if (q.type == 'single' || q.type == 'multiple' || q.type == 'judge' || q.type == 'fill') {
+        correct = Grader.check(q, ua);
+      } else {
+        if (ua.trim().isEmpty) {
+          correct = false;
+        } else if (app.aiConfigured) {
+          try {
+            final g = await ai.grade(q, ua);
+            correct = g.correct;
+          } catch (_) {
+            correct = false;
+            isUngraded = true;
+          }
+        } else {
+          correct = false;
+          isUngraded = true;
+        }
+      }
+      if (correct) {
+        correctCount++;
+        score += q.points;
+      } else {
+        wrong.add(q);
+      }
+      if (!isUngraded) {
+        await repo.recordAnswer(q, correct, ua, 'paper', paperId: paper.id);
+      } else {
+        ungraded++;
+      }
+    }
+    await repo.finishSession(sessionId ?? 0, score, correctCount, questions.length);
+    result = PaperResult(
+      paper: paper,
+      score: score,
+      totalScore: paper.officialTotalScore,
+      correctCount: correctCount,
+      totalCount: questions.length,
+      wrongQuestions: wrong,
+      ungradedCount: ungraded,
+    );
+    submitting = false;
+    submitted = true;
+    notifyListeners();
+    return result;
+  }
+}
