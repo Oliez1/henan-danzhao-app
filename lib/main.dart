@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
 import 'core.dart';
+import 'scratchpad.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -234,9 +235,55 @@ String formatDate(dynamic value) {
   return '${local.year}-${two(local.month)}-${two(local.day)} ${two(local.hour)}:${two(local.minute)}';
 }
 
+String formatScore(num? value) {
+  if (value == null) return '0';
+  if (value is int) return '$value';
+  if ((value - value.round()).abs() < 0.001) return '${value.round()}';
+  return value.toStringAsFixed(1);
+}
+
+/// 只用于显示排版：按原段落分段；超长段落在句号/问号处拆开，不删改原文。
+List<String> _materialParagraphs(String text) {
+  final normalized = text.replaceAll('\r\n', '\n').replaceAll('\r', '\n').trim();
+  if (normalized.isEmpty) return [];
+  final blocks = normalized
+      .split(RegExp(r'\n\s*\n'))
+      .map((e) => e.trim())
+      .where((e) => e.isNotEmpty)
+      .toList();
+  final result = <String>[];
+  for (final block in blocks) {
+    final clean = block.replaceAll(RegExp(r'\n+'), ' ').trim();
+    if (clean.length <= 240) {
+      result.add(clean);
+      continue;
+    }
+    final sentences = RegExp(r'[^。！？!?；;]+[。！？!?；;]?')
+        .allMatches(clean)
+        .map((m) => m.group(0)!.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    if (sentences.length <= 1) {
+      result.add(clean);
+      continue;
+    }
+    var current = '';
+    for (final sentence in sentences) {
+      if (current.isNotEmpty && current.length + sentence.length > 240) {
+        result.add(current);
+        current = '';
+      }
+      current += sentence;
+    }
+    if (current.isNotEmpty) result.add(current);
+  }
+  return result;
+}
+
 class QuestionHeader extends StatelessWidget {
   final Question question;
-  const QuestionHeader({super.key, required this.question});
+  final VoidCallback? onScratch;
+  const QuestionHeader({super.key, required this.question, this.onScratch});
 
   @override
   Widget build(BuildContext context) {
@@ -266,6 +313,13 @@ class QuestionHeader extends StatelessWidget {
                 label: const Text('补充题（非原题）', style: TextStyle(fontSize: 12)),
                 backgroundColor: color.tertiaryContainer,
                 visualDensity: VisualDensity.compact,
+              ),
+            if (onScratch != null)
+              ActionChip(
+                avatar: const Icon(Icons.edit_note_rounded, size: 16),
+                label: const Text('草稿', style: TextStyle(fontSize: 12)),
+                visualDensity: VisualDensity.compact,
+                onPressed: onScratch,
               ),
           ],
         ),
@@ -312,22 +366,32 @@ class QuestionBody extends StatelessWidget {
     final answer = question.answer.toUpperCase();
     final selectedLetters = selected.replaceAll(RegExp(r'[^A-Z]'), '').split('')..sort();
     final answerLetters = answer.replaceAll(RegExp(r'[^A-Z]'), '').split('')..sort();
+    final materialParagraphs = question.material == null ? <String>[] : _materialParagraphs(question.material!);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        if (question.material != null && question.material!.isNotEmpty)
+        if (materialParagraphs.isNotEmpty)
           Container(
             width: double.infinity,
-            margin: const EdgeInsets.only(bottom: 10),
-            padding: const EdgeInsets.all(12),
+            margin: const EdgeInsets.only(bottom: 14),
+            padding: const EdgeInsets.all(16),
             decoration: BoxDecoration(
               color: color.surfaceContainerHighest,
               borderRadius: BorderRadius.circular(10),
             ),
-            child: SelectableText(
-              question.material!,
-              style: const TextStyle(fontSize: 15, height: 1.5),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                for (var i = 0; i < materialParagraphs.length; i++)
+                  Padding(
+                    padding: EdgeInsets.only(bottom: i == materialParagraphs.length - 1 ? 0 : 12),
+                    child: SelectableText(
+                      materialParagraphs[i],
+                      style: const TextStyle(fontSize: 17, height: 1.9, letterSpacing: 0.2),
+                    ),
+                  ),
+              ],
             ),
           ),
         if (question.imagePaths.isNotEmpty)
@@ -352,7 +416,7 @@ class QuestionBody extends StatelessWidget {
           ),
         Text(
           '${question.paperOrder}. ${question.stem}',
-          style: const TextStyle(fontSize: 17, height: 1.55, fontWeight: FontWeight.w600),
+          style: const TextStyle(fontSize: 18.5, height: 1.75, fontWeight: FontWeight.w600, letterSpacing: 0.2),
         ),
         const SizedBox(height: 12),
         if (question.isChoice)
@@ -371,7 +435,7 @@ class QuestionBody extends StatelessWidget {
                 bg = color.primaryContainer;
               }
               return Padding(
-                padding: const EdgeInsets.only(bottom: 8),
+                padding: const EdgeInsets.only(bottom: 12),
                 child: Material(
                   color: bg ?? color.surfaceContainerHighest,
                   borderRadius: BorderRadius.circular(10),
@@ -379,7 +443,7 @@ class QuestionBody extends StatelessWidget {
                     borderRadius: BorderRadius.circular(10),
                     onTap: enabled && onOptionTap != null ? () => onOptionTap!(opt.key) : null,
                     child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
                       child: Row(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
@@ -387,14 +451,14 @@ class QuestionBody extends StatelessWidget {
                             question.isMultiple
                                 ? (isSelected ? Icons.check_box : Icons.check_box_outline_blank)
                                 : (isSelected ? Icons.radio_button_checked : Icons.radio_button_unchecked),
-                            size: 22,
+                            size: 24,
                             color: color.primary,
                           ),
                           const SizedBox(width: 10),
                           Expanded(
                             child: Text(
                               '${opt.key}. ${opt.text}',
-                              style: const TextStyle(fontSize: 16, height: 1.45),
+                              style: const TextStyle(fontSize: 17.5, height: 1.65, letterSpacing: 0.15),
                             ),
                           ),
                         ],
@@ -1124,7 +1188,7 @@ class _PracticeScreenState extends State<PracticeScreen> {
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                QuestionHeader(question: q),
+                                QuestionHeader(question: q, onScratch: () => showScratchpadSheet(context, q.id)),
                                 QuestionBody(
                                   question: q,
                                   options: c.displayOptions,
@@ -1599,9 +1663,12 @@ class _PaperSessionScreenState extends State<PaperSessionScreen> {
 
   @override
   void dispose() {
+    _controller.save();
     _controller.dispose();
     super.dispose();
   }
+
+  int _answeredCount() => _controller.answers.values.where((v) => v.trim().isNotEmpty).length;
 
   Future<void> _submit() async {
     final unanswered = _controller.questions.where((q) => (_controller.answers[q.id] ?? '').trim().isEmpty).length;
@@ -1634,27 +1701,44 @@ class _PaperSessionScreenState extends State<PaperSessionScreen> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text('答题卡', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+              Row(
+                children: [
+                  const Text('答题卡', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+                  const Spacer(),
+                  Text('已答 ${_answeredCount()} / 共 ${_controller.questions.length} 题',
+                      style: TextStyle(fontSize: 12, color: Theme.of(context).colorScheme.onSurfaceVariant)),
+                ],
+              ),
               const SizedBox(height: 8),
-              const Text('蓝色=已答，橙色=已标记，灰色=未答', style: TextStyle(fontSize: 12)),
-              const SizedBox(height: 8),
+              Wrap(
+                spacing: 12,
+                runSpacing: 4,
+                children: [
+                  _legendItem(Theme.of(context).colorScheme.primary, '已答', filled: true),
+                  _legendItem(Theme.of(context).colorScheme.outlineVariant, '未答'),
+                  _legendItem(Colors.orange, '标记', star: true),
+                  _legendItem(Theme.of(context).colorScheme.primary, '当前题', ring: true),
+                ],
+              ),
+              const SizedBox(height: 10),
               SizedBox(
-                height: 320,
+                height: 330,
                 child: GridView.builder(
                   gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
                     crossAxisCount: 6,
-                    mainAxisSpacing: 6,
-                    crossAxisSpacing: 6,
+                    mainAxisSpacing: 8,
+                    crossAxisSpacing: 8,
                   ),
                   itemCount: _controller.questions.length,
                   itemBuilder: (_, i) {
                     final q = _controller.questions[i];
                     final answered = (_controller.answers[q.id] ?? '').trim().isNotEmpty;
                     final marked = _controller.marked.contains(q.id);
-                    final color = marked
-                        ? Colors.orange
-                        : (answered ? Theme.of(context).colorScheme.primary : Theme.of(context).colorScheme.surfaceContainerHighest);
+                    final isCurrent = i == _controller.index;
+                    final color = Theme.of(context).colorScheme;
+                    final bg = answered ? color.primary : (marked ? Colors.orange.withOpacity(0.18) : color.surface);
                     return InkWell(
+                      borderRadius: BorderRadius.circular(10),
                       onTap: () {
                         _controller.goTo(i);
                         Navigator.pop(context);
@@ -1662,15 +1746,39 @@ class _PaperSessionScreenState extends State<PaperSessionScreen> {
                       child: Container(
                         alignment: Alignment.center,
                         decoration: BoxDecoration(
-                          color: color,
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                        child: Text(
-                          '${i + 1}',
-                          style: TextStyle(
-                            color: answered || marked ? Colors.white : Theme.of(context).colorScheme.onSurface,
-                            fontWeight: FontWeight.bold,
+                          color: bg,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                            color: isCurrent
+                                ? color.primary
+                                : (marked ? Colors.orange : (answered ? Colors.transparent : color.outlineVariant)),
+                            width: isCurrent ? 2.5 : 1.2,
                           ),
+                          boxShadow: isCurrent
+                              ? [BoxShadow(color: color.primary.withOpacity(0.35), blurRadius: 0, spreadRadius: 2)]
+                              : null,
+                        ),
+                        child: Stack(
+                          alignment: Alignment.center,
+                          children: [
+                            Text(
+                              '${i + 1}',
+                              style: TextStyle(
+                                color: answered ? Colors.white : color.onSurface,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            if (marked)
+                              Positioned(
+                                right: 4,
+                                top: 3,
+                                child: Icon(
+                                  Icons.star_rounded,
+                                  size: 13,
+                                  color: answered ? Colors.white : Colors.orange.shade800,
+                                ),
+                              ),
+                          ],
                         ),
                       ),
                     );
@@ -1681,6 +1789,26 @@ class _PaperSessionScreenState extends State<PaperSessionScreen> {
           ),
         ),
       ),
+    );
+  }
+
+  Widget _legendItem(Color color, String label, {bool filled = false, bool star = false, bool ring = false}) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(
+          width: 16,
+          height: 16,
+          decoration: BoxDecoration(
+            color: filled ? color : Colors.transparent,
+            borderRadius: BorderRadius.circular(4),
+            border: Border.all(color: color, width: ring ? 2.5 : 1.2),
+          ),
+          child: star ? Icon(Icons.star_rounded, size: 11, color: Colors.orange.shade800) : null,
+        ),
+        const SizedBox(width: 4),
+        Text(label, style: TextStyle(fontSize: 11, color: Theme.of(context).colorScheme.onSurfaceVariant)),
+      ],
     );
   }
 
@@ -1700,11 +1828,6 @@ class _PaperSessionScreenState extends State<PaperSessionScreen> {
                   icon: Icon(q != null && c.marked.contains(q.id) ? Icons.bookmark : Icons.bookmark_border),
                   onPressed: q == null ? null : c.toggleMark,
                 ),
-                IconButton(
-                  tooltip: '答题卡',
-                  icon: const Icon(Icons.grid_view),
-                  onPressed: c.questions.isEmpty ? null : _showAnswerCard,
-                ),
                 TextButton(
                   onPressed: c.submitting ? null : _submit,
                   child: const Text('交卷'),
@@ -1717,55 +1840,106 @@ class _PaperSessionScreenState extends State<PaperSessionScreen> {
                     ? const Center(child: Column(mainAxisSize: MainAxisSize.min, children: [CircularProgressIndicator(), SizedBox(height: 12), Text('正在判分...')]))
                     : q == null
                         ? const Center(child: Text('试卷没有题目'))
-                        : ListView(
-                            padding: const EdgeInsets.all(16),
+                        : Column(
                             children: [
-                              LinearProgressIndicator(value: (c.index + 1) / c.questions.length),
-                              const SizedBox(height: 8),
-                              Text('第 ${c.index + 1} / ${c.questions.length} 题 · 本卷已答 ${c.answers.values.where((v) => v.trim().isNotEmpty).length} 题'),
-                              const SizedBox(height: 10),
                               Container(
-                                padding: const EdgeInsets.all(16),
-                                decoration: BoxDecoration(
-                                  color: Theme.of(context).colorScheme.surface,
-                                  borderRadius: BorderRadius.circular(22),
-                                  border: Border.all(
-                                    color: Theme.of(context).colorScheme.outlineVariant.withOpacity(0.5),
-                                  ),
-                                ),
+                                padding: const EdgeInsets.fromLTRB(16, 10, 16, 2),
                                 child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
-                                    QuestionHeader(question: q),
-                                    QuestionBody(
-                                      question: q,
-                                      options: c.displayOptionsFor(q),
-                                      selectedAnswer: c.answers[q.id],
-                                      showFeedback: false,
-                                      enabled: true,
-                                      onOptionTap: q.isMultiple ? c.toggleMultiple : c.selectSingle,
-                                      onTextChanged: c.setText,
+                                    Row(
+                                      children: [
+                                        Expanded(
+                                          child: Text(
+                                            '已答 ${_answeredCount()} / 共 ${c.questions.length} 题',
+                                            style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+                                          ),
+                                        ),
+                                        Text(
+                                          '第 ${c.index + 1} / ${c.questions.length} 题',
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            color: Theme.of(context).colorScheme.onSurfaceVariant,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 6),
+                                    ClipRRect(
+                                      borderRadius: BorderRadius.circular(4),
+                                      child: LinearProgressIndicator(
+                                        value: (c.index + 1) / c.questions.length,
+                                      ),
+                                    ),
+                                    Row(
+                                      children: [
+                                        TextButton.icon(
+                                          onPressed: _showAnswerCard,
+                                          icon: const Icon(Icons.grid_view_rounded, size: 18),
+                                          label: const Text('答题卡'),
+                                        ),
+                                        const Spacer(),
+                                        if (c.marked.isNotEmpty)
+                                          Text(
+                                            '已标记 ${c.marked.length} 题',
+                                            style: TextStyle(
+                                              fontSize: 12,
+                                              color: Theme.of(context).colorScheme.onSurfaceVariant,
+                                            ),
+                                          ),
+                                      ],
                                     ),
                                   ],
                                 ),
                               ),
-                              const SizedBox(height: 16),
-                              Row(
-                                children: [
-                                  Expanded(
-                                    child: OutlinedButton(
-                                      onPressed: c.index == 0 ? null : () => c.goTo(c.index - 1),
-                                      child: const Text('上一题'),
+                              Expanded(
+                                child: ListView(
+                                  padding: const EdgeInsets.fromLTRB(16, 6, 16, 24),
+                                  children: [
+                                    Container(
+                                      padding: const EdgeInsets.all(16),
+                                      decoration: BoxDecoration(
+                                        color: Theme.of(context).colorScheme.surface,
+                                        borderRadius: BorderRadius.circular(22),
+                                        border: Border.all(
+                                          color: Theme.of(context).colorScheme.outlineVariant.withOpacity(0.5),
+                                        ),
+                                      ),
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          QuestionHeader(question: q, onScratch: () => showScratchpadSheet(context, q.id)),
+                                          QuestionBody(
+                                            question: q,
+                                            options: c.displayOptionsFor(q),
+                                            selectedAnswer: c.answers[q.id],
+                                            showFeedback: false,
+                                            enabled: true,
+                                            onOptionTap: q.isMultiple ? c.toggleMultiple : c.selectSingle,
+                                            onTextChanged: c.setText,
+                                          ),
+                                        ],
+                                      ),
                                     ),
-                                  ),
-                                  const SizedBox(width: 8),
-                                  Expanded(
-                                    child: FilledButton(
-                                      onPressed: c.index + 1 >= c.questions.length ? null : () => c.goTo(c.index + 1),
-                                      child: const Text('下一题'),
+                                    const SizedBox(height: 16),
+                                    Row(
+                                      children: [
+                                        Expanded(
+                                          child: OutlinedButton(
+                                            onPressed: c.index == 0 ? null : () => c.goTo(c.index - 1),
+                                            child: const Text('上一题'),
+                                          ),
+                                        ),
+                                        const SizedBox(width: 8),
+                                        Expanded(
+                                          child: FilledButton(
+                                            onPressed: c.index + 1 >= c.questions.length ? null : () => c.goTo(c.index + 1),
+                                            child: const Text('下一题'),
+                                          ),
+                                        ),
+                                      ],
                                     ),
-                                  ),
-                                ],
+                                  ],
+                                ),
                               ),
                             ],
                           ),
@@ -1776,17 +1950,154 @@ class _PaperSessionScreenState extends State<PaperSessionScreen> {
   }
 }
 
-class PaperResultScreen extends StatelessWidget {
+class PaperResultScreen extends StatefulWidget {
   final PaperResult result;
   const PaperResultScreen({super.key, required this.result});
 
   @override
+  State<PaperResultScreen> createState() => _PaperResultScreenState();
+}
+
+class _PaperResultScreenState extends State<PaperResultScreen> {
+  final _repo = QuestionRepository();
+  late PaperResult _result;
+  bool _grading = false;
+  String? _aiMessage;
+
+  @override
+  void initState() {
+    super.initState();
+    _result = widget.result;
+    _reload();
+  }
+
+  Future<void> _reload() async {
+    final fresh = await _repo.loadPaperResult(_result.sessionId);
+    if (mounted && fresh != null) setState(() => _result = fresh);
+  }
+
+  String _friendlyAiError(Object e) {
+    final s = e.toString().replaceFirst('Exception: ', '');
+    return s.isEmpty ? 'AI 批改失败，请稍后重试' : s;
+  }
+
+  Future<void> _gradeAi() async {
+    if (_grading) return;
+    final app = context.read<AppState>();
+    if (!app.aiConfigured) {
+      setState(() => _aiMessage = '未配置 AI API Key，请到「我 → 设置 → AI 服务」填写 Key 后再来批改。');
+      return;
+    }
+    final subjective = _result.questions.where((q) => q.isAiSubjective).toList();
+    if (subjective.isEmpty) return;
+    setState(() {
+      _grading = true;
+      _aiMessage = null;
+    });
+    final ai = AiService(app);
+    for (final q in subjective) {
+      if (!mounted) break;
+      final ua = _result.answers[q.id] ?? '';
+      try {
+        final g = await ai.gradeRubric(q, ua);
+        await _repo.saveAiGrade(_result.sessionId, q.id, g, ua);
+        if (q.points > 0 && g.score < q.points * 0.6) {
+          await _repo.setWrongActive(q, true);
+        }
+        final fresh = await _repo.loadPaperResult(_result.sessionId);
+        if (mounted && fresh != null) setState(() => _result = fresh);
+      } catch (e) {
+        final msg = _friendlyAiError(e);
+        await _repo.saveAiError(_result.sessionId, q.id, msg, ua);
+        final fresh = await _repo.loadPaperResult(_result.sessionId);
+        if (mounted && fresh != null) setState(() => _result = fresh);
+      }
+      if (mounted) {
+        await _repo.updateSessionScore(_result.sessionId, _result.score);
+      }
+    }
+    if (mounted) setState(() => _grading = false);
+  }
+
+  Widget _pointBlock(String title, List<String> points) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(title, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700)),
+          const SizedBox(height: 3),
+          ...points.map((p) => Padding(
+                padding: const EdgeInsets.only(bottom: 2),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text('· '),
+                    Expanded(child: Text(p, style: const TextStyle(fontSize: 13, height: 1.45))),
+                  ],
+                ),
+              )),
+        ],
+      ),
+    );
+  }
+
+  Widget _aiQuestionCard(BuildContext context, Question q) {
+    final grade = _result.aiGrades[q.id];
+    final err = _result.aiErrors[q.id];
+    final theme = Theme.of(context);
+    final ua = _result.answers[q.id] ?? '';
+    return Card(
+      margin: const EdgeInsets.only(bottom: 10),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('${q.paperOrder}. ${q.stem}',
+                maxLines: 3, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w700)),
+            if (ua.trim().isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text('我的答案：$ua',
+                    maxLines: 4, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 13, color: theme.colorScheme.onSurfaceVariant)),
+              ),
+            const SizedBox(height: 8),
+            if (grade != null) ...[
+              Text('得分 ${formatScore(grade.score)} / ${formatScore(grade.maxScore)}',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: theme.colorScheme.primary)),
+              if (grade.hitPoints.isNotEmpty) _pointBlock('命中得分点', grade.hitPoints),
+              if (grade.missedPoints.isNotEmpty) _pointBlock('漏掉的点', grade.missedPoints),
+              if (grade.issues.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Text('问题在哪：${grade.issues}', style: const TextStyle(fontSize: 13, height: 1.45)),
+                ),
+              if (grade.improvement.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Text('怎么改：${grade.improvement}', style: const TextStyle(fontSize: 13, height: 1.45)),
+                ),
+            ] else if (err != null)
+              Text('待批改：$err', style: TextStyle(color: theme.colorScheme.error, fontSize: 13))
+            else
+              Text('待 AI 批改', style: TextStyle(color: theme.colorScheme.onSurfaceVariant, fontSize: 13)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final accuracy = result.totalCount == 0 ? 0.0 : result.correctCount / result.totalCount;
+    final result = _result;
+    final theme = Theme.of(context);
+    final app = context.watch<AppState>();
+    final subjective = result.questions.where((q) => q.isAiSubjective).toList();
     return Scaffold(
       appBar: AppBar(title: const Text('试卷结果')),
       body: ListView(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 28),
         children: [
           Card(
             child: Padding(
@@ -1795,30 +2106,69 @@ class PaperResultScreen extends StatelessWidget {
                 children: [
                   Text(result.paper.name, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
                   const SizedBox(height: 12),
-                  Text('${result.score} / ${result.totalScore}', style: const TextStyle(fontSize: 34, fontWeight: FontWeight.bold)),
-                  const SizedBox(height: 4),
-                  Text('正确率 ${(accuracy * 100).toStringAsFixed(1)}% · 答对 ${result.correctCount} / ${result.totalCount} 题'),
-                  if (result.ungradedCount > 0)
+                  Text('${formatScore(result.score)} / ${result.totalScore}',
+                      style: const TextStyle(fontSize: 34, fontWeight: FontWeight.bold)),
+                  const SizedBox(height: 6),
+                  Text('客观题 ${formatScore(result.objectiveScore)} / ${result.objectiveFullScore} 分 · 答对 ${result.objectiveCorrectCount} / ${result.objectiveCount} 题'),
+                  if (result.hasSubjective) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      '主观题 AI 得分 ${formatScore(result.subjectiveScore)} / ${result.subjectiveMaxScore} 分'
+                      '${result.pendingCount > 0 ? ' · 还有 ${result.pendingCount} 题待批改' : ''}',
+                    ),
+                  ],
+                  if (result.pendingCount > 0)
                     Padding(
                       padding: const EdgeInsets.only(top: 8),
                       child: Text(
-                        '有 ${result.ungradedCount} 道主观题未判分（未配置 AI 或 AI 判分失败），按 0 分计。',
-                        style: TextStyle(color: Theme.of(context).colorScheme.error, fontSize: 13),
+                        '主观题先显示为“待 AI 批改”，不按 0 分或错误处理。',
+                        style: TextStyle(fontSize: 12, color: theme.colorScheme.onSurfaceVariant),
                       ),
+                    ),
+                  if (_aiMessage != null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 8),
+                      child: Text(_aiMessage!, style: TextStyle(fontSize: 12, color: theme.colorScheme.error)),
                     ),
                 ],
               ),
             ),
           ),
+          if (result.hasSubjective) ...[
+            const SizedBox(height: 12),
+            FilledButton.icon(
+              onPressed: _grading ? null : _gradeAi,
+              icon: _grading
+                  ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                  : const Icon(Icons.auto_awesome),
+              label: Text(_grading ? 'AI 批改中…' : (result.pendingCount > 0 ? 'AI 批改' : '重新批改')),
+            ),
+            if (!app.aiConfigured && result.pendingCount > 0)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text('待批改：还没有配置 AI API Key，可稍后配置后再批改。',
+                    style: TextStyle(fontSize: 12, color: theme.colorScheme.onSurfaceVariant)),
+              ),
+            const SizedBox(height: 16),
+            const Text('主观题 AI 批改', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+            const SizedBox(height: 8),
+            ...subjective.map((q) => _aiQuestionCard(context, q)),
+          ],
           const SizedBox(height: 8),
           Text('本次错题（${result.wrongQuestions.length} 道）', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
           if (result.wrongQuestions.isEmpty)
-            const Padding(padding: EdgeInsets.all(16), child: Text('全对，太棒了！'))
+            const Padding(padding: EdgeInsets.all(16), child: Text('没有错题，太棒了！'))
           else
             ...result.wrongQuestions.map((q) => Card(
                   child: ExpansionTile(
                     title: Text(q.stem, maxLines: 3, overflow: TextOverflow.ellipsis),
-                    subtitle: Text('正确答案：${q.answer}', maxLines: 2, overflow: TextOverflow.ellipsis),
+                    subtitle: Text(
+                      q.isAiSubjective
+                          ? 'AI 得分：${formatScore(result.aiGrades[q.id]?.score)} / ${q.points} 分'
+                          : '正确答案：${q.answer}',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
                     children: [
                       Padding(
                         padding: const EdgeInsets.all(14),
@@ -1829,8 +2179,8 @@ class PaperResultScreen extends StatelessWidget {
                 )),
           const SizedBox(height: 12),
           FilledButton(
-            onPressed: () => Navigator.of(context).popUntil((route) => route.isFirst),
-            child: const Text('返回试卷列表'),
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('返回'),
           ),
         ],
       ),
@@ -2343,9 +2693,18 @@ class PaperHistoryScreen extends StatelessWidget {
               final r = rows[i];
               return Card(
                 child: ListTile(
+                  onTap: () async {
+                    final sessionId = (r['id'] as num?)?.toInt();
+                    if (sessionId == null) return;
+                    final result = await repo.loadPaperResult(sessionId);
+                    if (!context.mounted || result == null) return;
+                    await Navigator.of(context).push(
+                      MaterialPageRoute<void>(builder: (_) => PaperResultScreen(result: result)),
+                    );
+                  },
                   title: Text(r['paper_name']?.toString() ?? ''),
-                  subtitle: Text('${formatDate(r['finished_at'])} · 答对 ${r['correct_count']} / ${r['total_count']} 题'),
-                  trailing: Text('${r['score']} / ${r['full_score']} 分', style: const TextStyle(fontWeight: FontWeight.bold)),
+                  subtitle: Text('${formatDate(r['finished_at'])} · 答对 ${r['correct_count']} 题'),
+                  trailing: Text('${formatScore(r['score'] as num?)} / ${r['full_score']} 分', style: const TextStyle(fontWeight: FontWeight.bold)),
                 ),
               );
             },

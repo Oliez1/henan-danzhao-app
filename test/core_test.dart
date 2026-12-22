@@ -6,9 +6,11 @@ Question makeQuestion({
   required String answer,
   List<String> accepted = const [],
   List<Map<String, String>> options = const [],
+  String id = 'TEST-1',
+  int points = 1,
 }) {
   return Question.fromMap({
-    'id': 'TEST-1',
+    'id': id,
     'subject': '职测',
     'paper_id': 'TEST',
     'paper_name': '测试卷',
@@ -25,7 +27,7 @@ Question makeQuestion({
     'image_paths_json': '[]',
     'chapter': '测试',
     'topic': '测试',
-    'points': 1,
+    'points': points,
     'answer_type': 'key',
     'grading_mode': 'auto',
     'is_auto_gradable': 1,
@@ -72,5 +74,89 @@ void main() {
     expect(q.acceptedAnswers, contains('x=1'));
     expect(q.isAutoGradable, isTrue);
     expect(q.isOriginal, isTrue);
+  });
+
+  test('fill is auto, short is subjective and AI graded', () {
+    final fill = makeQuestion(type: 'fill', answer: '1/2');
+    final short = makeQuestion(type: 'short', answer: '参考答案');
+    expect(fill.isAiSubjective, isFalse);
+    expect(short.isAiSubjective, isTrue);
+  });
+
+  test('AI grade result parses string numbers and clamps score', () {
+    final g = AiGradeResult.fromJson({
+      'score': '3',
+      'max_score': '5',
+      'hit_points': ['要点1'],
+      'missed_points': ['要点2'],
+      'issues': '有漏点',
+      'improvement': '补充要点2',
+    });
+    expect(g.score, 3.0);
+    expect(g.maxScore, 5.0);
+    expect(g.hitPoints, ['要点1']);
+    expect(g.improvement, '补充要点2');
+  });
+
+  test('paper result waits for AI and adds subjective score', () {
+    const paper = Paper(
+      id: 'PAPER-TEST',
+      subject: '职测',
+      name: '测试卷',
+      school: '',
+      year: 2026,
+      officialQuestionCount: 2,
+      includedQuestionCount: 2,
+      officialTotalScore: 10,
+      includedTotalScore: 10,
+      isComplete: true,
+      supplementCount: 0,
+      originalCount: 2,
+      hasSupplements: false,
+      sourceUrl: '',
+      notes: '',
+      sortOrder: 0,
+    );
+    final single = makeQuestion(
+      id: 'Q1',
+      type: 'single',
+      answer: 'B',
+      points: 6,
+      options: [
+        {'key': 'A', 'text': '甲'},
+        {'key': 'B', 'text': '乙'},
+      ],
+    );
+    final short = makeQuestion(id: 'Q2', type: 'short', answer: '参考要点', points: 4);
+    var result = PaperResult(
+      paper: paper,
+      sessionId: 1,
+      questions: [single, short],
+      answers: {'Q1': 'B', 'Q2': '我的答案'},
+    );
+    expect(result.objectiveScore, 6);
+    expect(result.subjectiveScore, 0);
+    expect(result.pendingCount, 1);
+    expect(result.wrongQuestions, isEmpty);
+
+    result = PaperResult(
+      paper: paper,
+      sessionId: 1,
+      questions: [single, short],
+      answers: {'Q1': 'B', 'Q2': '我的答案'},
+      aiGrades: {
+        'Q2': const AiGradeResult(
+          score: 2,
+          maxScore: 4,
+          hitPoints: ['要点一'],
+          missedPoints: ['要点二'],
+          issues: '漏点',
+          improvement: '补充',
+        ),
+      },
+    );
+    expect(result.score, 8);
+    expect(result.pendingCount, 0);
+    expect(result.wrongQuestions.map((q) => q.id), contains('Q2'));
   });
 }

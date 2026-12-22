@@ -131,7 +131,10 @@ class Question {
     required this.sourceUrl,
   });
 
-  bool get isSubjective => type == 'short' || type == 'solve';
+  bool get isSubjective => type == 'short' || type == 'solve' || type == 'essay';
+  bool get isAiSubjective =>
+      options.isEmpty &&
+      (isSubjective || gradingMode == 'ai' || answerType == 'reference' || !isAutoGradable);
   bool get isMultiple => type == 'multiple';
   bool get isChoice => type == 'single' || type == 'multiple' || type == 'judge';
 
@@ -263,8 +266,12 @@ class DatabaseHelper {
     final path = p.join(dir, 'henan_danzhao.db');
     _db = await openDatabase(
       path,
-      version: 1,
+      version: 2,
       onCreate: (db, version) async {
+        await _createTables(db);
+      },
+      onUpgrade: (db, oldVersion, newVersion) async {
+        // 只新增表，不删除/重建用户数据。
         await _createTables(db);
       },
     );
@@ -327,6 +334,15 @@ class DatabaseHelper {
         answers_json TEXT, marked_json TEXT,
         status TEXT NOT NULL DEFAULT 'doing',
         score INTEGER, correct_count INTEGER, total_count INTEGER
+      )''',
+      '''CREATE TABLE IF NOT EXISTS paper_ai_grades (
+        session_id INTEGER NOT NULL, question_id TEXT NOT NULL,
+        result_json TEXT, score REAL NOT NULL DEFAULT 0, max_score REAL NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'graded', error TEXT, user_answer TEXT, updated_at TEXT,
+        PRIMARY KEY (session_id, question_id)
+      )''',
+      '''CREATE TABLE IF NOT EXISTS scratch_notes (
+        question_id TEXT PRIMARY KEY, strokes_json TEXT NOT NULL, updated_at TEXT
       )''',
       'CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)',
       'CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT)',
@@ -489,6 +505,54 @@ class AiGrade {
   const AiGrade({required this.correct, required this.feedback});
 }
 
+class AiGradeResult {
+  final double score;
+  final double maxScore;
+  final List<String> hitPoints;
+  final List<String> missedPoints;
+  final String issues;
+  final String improvement;
+
+  const AiGradeResult({
+    required this.score,
+    required this.maxScore,
+    required this.hitPoints,
+    required this.missedPoints,
+    required this.issues,
+    required this.improvement,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'score': score,
+        'max_score': maxScore,
+        'hit_points': hitPoints,
+        'missed_points': missedPoints,
+        'issues': issues,
+        'improvement': improvement,
+      };
+
+  factory AiGradeResult.fromJson(Map<String, dynamic> m) {
+    List<String> strings(dynamic v) {
+      if (v is List) return v.map((e) => e.toString()).toList();
+      if (v == null) return [];
+      return [v.toString()];
+    }
+
+    double number(dynamic v) => v is num ? v.toDouble() : double.tryParse(v?.toString() ?? '') ?? 0;
+    final maxScore = number(m['max_score']);
+    var score = number(m['score']);
+    if (maxScore > 0) score = score.clamp(0, maxScore).toDouble();
+    return AiGradeResult(
+      score: score,
+      maxScore: maxScore,
+      hitPoints: strings(m['hit_points']),
+      missedPoints: strings(m['missed_points']),
+      issues: (m['issues'] ?? '').toString(),
+      improvement: (m['improvement'] ?? '').toString(),
+    );
+  }
+}
+
 class AiService {
   final AppState app;
   AiService(this.app);
@@ -619,6 +683,67 @@ ${_questionText(q)}
       correct: content.contains('正确') || content.toLowerCase().contains('true'),
       feedback: content,
     );
+  }
+
+  Future<AiGradeResult> gradeRubric(Question q, String userAnswer) async {
+    if (!app.aiConfigured) throw AiNotConfiguredException();
+    final maxScore = q.points > 0 ? q.points.toDouble() : 1.0;
+    final material = (q.material ?? '').trim();
+    final rubric = q.explanation.trim();
+    final prompt = '''你是河南单招考试阅卷老师。请严格依据参考答案和评分细则给分，不要因为学生表述与参考答案不同就扣分。
+题目：
+${q.stem}
+
+${material.isEmpty ? '' : '材料：\n$material\n'}
+参考答案：
+${q.answer}
+
+评分细则/评分要点：
+${rubric.isEmpty ? '没有独立评分细则，请依据参考答案和题目分值合理分步给分。' : rubric}
+
+我的答案：
+${userAnswer.trim().isEmpty ? '（未作答）' : userAnswer}
+
+满分：$maxScore 分。请逐条判断得分点，只能输出一个 JSON 对象，不要输出其他文字：
+{"score": 0, "max_score": $maxScore, "hit_points": ["得分点1（得1分）", "得分点2（得2分）"], "missed_points": ["未命中的得分点"], "issues": "主要问题", "improvement": "怎么改"}
+''';
+    final body = jsonEncode({
+      'model': app.aiModel.trim(),
+      'stream': false,
+      'temperature': 0.1,
+      'messages': [
+        {'role': 'system', 'content': '你是严谨的阅卷老师。按评分细则给分，只输出指定 JSON。'},
+        {'role': 'user', 'content': prompt},
+      ],
+    });
+    final resp = await http
+        .post(_uri, headers: _headers, body: body)
+        .timeout(const Duration(seconds: 120));
+    if (resp.statusCode != 200) {
+      final text = utf8.decode(resp.bodyBytes, allowMalformed: true);
+      throw Exception('AI 批改失败（${resp.statusCode}）：${text.substring(0, min(text.length, 180))}');
+    }
+    final data = jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
+    final content = data['choices']?[0]?['message']?['content']?.toString() ?? '';
+    final start = content.indexOf('{');
+    final end = content.lastIndexOf('}');
+    if (start < 0 || end <= start) {
+      throw Exception('AI 批改结果格式不正确，请重试');
+    }
+    try {
+      final m = jsonDecode(content.substring(start, end + 1)) as Map<String, dynamic>;
+      final parsed = AiGradeResult.fromJson(m);
+      return AiGradeResult(
+        score: parsed.score.clamp(0, maxScore).toDouble(),
+        maxScore: maxScore,
+        hitPoints: parsed.hitPoints,
+        missedPoints: parsed.missedPoints,
+        issues: parsed.issues,
+        improvement: parsed.improvement,
+      );
+    } catch (_) {
+      throw Exception('AI 批改结果无法解析，请重试');
+    }
   }
 }
 
@@ -932,6 +1057,119 @@ class QuestionRepository {
     final v = rows.first['s'];
     return v == null ? null : (v as num).toInt();
   }
+
+  Future<Paper?> getPaperById(String id) async {
+    final db = await _db;
+    final rows = await db.query('papers', where: 'id = ?', whereArgs: [id], limit: 1);
+    return rows.isEmpty ? null : Paper.fromMap(Map<String, Object?>.from(rows.first));
+  }
+
+  Future<void> updateSessionScore(int id, num score) async {
+    final db = await _db;
+    await db.update(
+      'paper_sessions',
+      {'score': score, 'updated_at': DateTime.now().toUtc().toIso8601String()},
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+  }
+
+  Future<void> saveAiGrade(int sessionId, String questionId, AiGradeResult grade, String userAnswer) async {
+    final db = await _db;
+    await db.insert(
+      'paper_ai_grades',
+      {
+        'session_id': sessionId,
+        'question_id': questionId,
+        'result_json': jsonEncode(grade.toJson()),
+        'score': grade.score,
+        'max_score': grade.maxScore,
+        'status': 'graded',
+        'error': null,
+        'user_answer': userAnswer,
+        'updated_at': DateTime.now().toUtc().toIso8601String(),
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<void> saveAiError(int sessionId, String questionId, String error, String userAnswer) async {
+    final db = await _db;
+    await db.insert(
+      'paper_ai_grades',
+      {
+        'session_id': sessionId,
+        'question_id': questionId,
+        'result_json': null,
+        'score': 0,
+        'max_score': 0,
+        'status': 'error',
+        'error': error,
+        'user_answer': userAnswer,
+        'updated_at': DateTime.now().toUtc().toIso8601String(),
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<PaperResult?> loadPaperResult(int sessionId) async {
+    final db = await _db;
+    final rows = await db.query('paper_sessions', where: 'id = ?', whereArgs: [sessionId], limit: 1);
+    if (rows.isEmpty) return null;
+    final session = Map<String, Object?>.from(rows.first);
+    final paper = await getPaperById(session['paper_id'] as String);
+    if (paper == null) return null;
+    final questions = await getQuestionsForPaper(paper.id);
+    final answers = <String, String>{};
+    final aj = session['answers_json'] as String?;
+    if (aj != null && aj.isNotEmpty) {
+      try {
+        answers.addAll(Map<String, String>.from(jsonDecode(aj) as Map));
+      } catch (_) {}
+    }
+    final gradeRows = await db.query('paper_ai_grades', where: 'session_id = ?', whereArgs: [sessionId]);
+    final grades = <String, AiGradeResult>{};
+    final errors = <String, String>{};
+    for (final row in gradeRows) {
+      final qid = row['question_id'] as String;
+      final rj = row['result_json'] as String?;
+      if (row['status'] == 'graded' && rj != null && rj.isNotEmpty) {
+        try {
+          grades[qid] = AiGradeResult.fromJson(Map<String, dynamic>.from(jsonDecode(rj) as Map));
+        } catch (_) {}
+      } else if (row['status'] == 'error') {
+        errors[qid] = (row['error'] as String?) ?? 'AI 批改失败';
+      }
+    }
+    return PaperResult(
+      paper: paper,
+      sessionId: sessionId,
+      questions: questions,
+      answers: answers,
+      aiGrades: grades,
+      aiErrors: errors,
+    );
+  }
+
+  Future<String?> getScratch(String questionId) async {
+    final db = await _db;
+    final rows = await db.query('scratch_notes',
+        columns: ['strokes_json'], where: 'question_id = ?', whereArgs: [questionId], limit: 1);
+    return rows.isEmpty ? null : rows.first['strokes_json'] as String?;
+  }
+
+  Future<void> saveScratch(String questionId, String strokesJson) async {
+    final db = await _db;
+    await db.insert(
+      'scratch_notes',
+      {
+        'question_id': questionId,
+        'strokes_json': strokesJson,
+        'updated_at': DateTime.now().toUtc().toIso8601String(),
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1121,21 +1359,71 @@ class PracticeController extends ChangeNotifier {
 // ---------------------------------------------------------------------------
 class PaperResult {
   final Paper paper;
-  final int score;
-  final int totalScore;
-  final int correctCount;
-  final int totalCount;
-  final List<Question> wrongQuestions;
-  final int ungradedCount;
+  final int sessionId;
+  final List<Question> questions;
+  final Map<String, String> answers;
+  final Map<String, AiGradeResult> aiGrades;
+  final Map<String, String> aiErrors;
   const PaperResult({
     required this.paper,
-    required this.score,
-    required this.totalScore,
-    required this.correctCount,
-    required this.totalCount,
-    required this.wrongQuestions,
-    required this.ungradedCount,
+    required this.sessionId,
+    required this.questions,
+    required this.answers,
+    this.aiGrades = const {},
+    this.aiErrors = const {},
   });
+
+  int get objectiveCount => questions.where((q) => !q.isAiSubjective).length;
+  int get subjectiveCount => questions.length - objectiveCount;
+  int get objectiveFullScore =>
+      questions.where((q) => !q.isAiSubjective).fold(0, (s, q) => s + q.points);
+  int get subjectiveMaxScore =>
+      questions.where((q) => q.isAiSubjective).fold(0, (s, q) => s + q.points);
+
+  int get objectiveCorrectCount {
+    var n = 0;
+    for (final q in questions) {
+      if (q.isAiSubjective) continue;
+      if (Grader.check(q, answers[q.id] ?? '')) n++;
+    }
+    return n;
+  }
+
+  int get objectiveScore {
+    var s = 0;
+    for (final q in questions) {
+      if (q.isAiSubjective) continue;
+      if (Grader.check(q, answers[q.id] ?? '')) s += q.points;
+    }
+    return s;
+  }
+
+  double get subjectiveScore {
+    var s = 0.0;
+    for (final q in questions) {
+      if (!q.isAiSubjective) continue;
+      s += aiGrades[q.id]?.score ?? 0;
+    }
+    return s;
+  }
+
+  double get score => objectiveScore + subjectiveScore;
+  int get totalScore => paper.officialTotalScore;
+  bool get hasSubjective => subjectiveCount > 0;
+  int get pendingCount => questions.where((q) => q.isAiSubjective && !aiGrades.containsKey(q.id)).length;
+
+  List<Question> get wrongQuestions {
+    final wrong = <Question>[];
+    for (final q in questions) {
+      if (q.isAiSubjective) {
+        final g = aiGrades[q.id];
+        if (g != null && q.points > 0 && g.score < q.points * 0.6) wrong.add(q);
+      } else if (!Grader.check(q, answers[q.id] ?? '')) {
+        wrong.add(q);
+      }
+    }
+    return wrong;
+  }
 }
 
 class PaperController extends ChangeNotifier {
@@ -1242,54 +1530,25 @@ class PaperController extends ChangeNotifier {
     if (submitted || submitting) return result;
     submitting = true;
     notifyListeners();
-    final ai = AiService(app);
     var correctCount = 0;
     var score = 0;
-    final wrong = <Question>[];
-    var ungraded = 0;
     for (final q in questions) {
       final ua = answers[q.id] ?? '';
-      bool correct = false;
-      bool isUngraded = false;
-      if (q.type == 'single' || q.type == 'multiple' || q.type == 'judge' || q.type == 'fill') {
-        correct = Grader.check(q, ua);
-      } else {
-        if (ua.trim().isEmpty) {
-          correct = false;
-        } else if (app.aiConfigured) {
-          try {
-            final g = await ai.grade(q, ua);
-            correct = g.correct;
-          } catch (_) {
-            correct = false;
-            isUngraded = true;
-          }
-        } else {
-          correct = false;
-          isUngraded = true;
-        }
-      }
+      // 主观题交卷时不自动判错、不按 0 分处理，等待结果页的 AI 批改。
+      if (q.isAiSubjective) continue;
+      final correct = Grader.check(q, ua);
       if (correct) {
         correctCount++;
         score += q.points;
-      } else {
-        wrong.add(q);
       }
-      if (!isUngraded) {
-        await repo.recordAnswer(q, correct, ua, 'paper', paperId: paper.id);
-      } else {
-        ungraded++;
-      }
+      await repo.recordAnswer(q, correct, ua, 'paper', paperId: paper.id);
     }
     await repo.finishSession(sessionId ?? 0, score, correctCount, questions.length);
     result = PaperResult(
       paper: paper,
-      score: score,
-      totalScore: paper.officialTotalScore,
-      correctCount: correctCount,
-      totalCount: questions.length,
-      wrongQuestions: wrong,
-      ungradedCount: ungraded,
+      sessionId: sessionId ?? 0,
+      questions: List<Question>.from(questions),
+      answers: Map<String, String>.from(answers),
     );
     submitting = false;
     submitted = true;
