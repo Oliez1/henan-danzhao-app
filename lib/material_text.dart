@@ -438,9 +438,7 @@ class _MaterialTextBlockState extends State<MaterialTextBlock> {
                 onSelectionChanged: _enabled
                     ? (selection, cause) {}
                     : null,
-                contextMenuBuilder: _enabled
-                    ? (context, state) => _contextMenu(context, state, i)
-                    : null,
+                contextMenuBuilder: (context, state) => _contextMenu(context, state, i),
               ),
             ),
         ],

@@ -838,6 +838,14 @@ class _PracticeTabState extends State<PracticeTab> {
       if (((s?['is_wrong_active'] as num?)?.toInt() ?? 0) == 1) wrong++;
       if (((s?['is_favorite'] as num?)?.toInt() ?? 0) == 1) favorite++;
     }
+    final aiWrong = (await _repo.getQuestions(subject: _subject, wrongOnly: true))
+        .where((q) => q.isAiGenerated)
+        .length;
+    final aiFavorite = (await _repo.getQuestions(subject: _subject, favoriteOnly: true))
+        .where((q) => q.isAiGenerated)
+        .length;
+    wrong += aiWrong;
+    favorite += aiFavorite;
     if (!mounted) return;
     setState(() {
       _total = qs.length;
@@ -3508,6 +3516,10 @@ class _MeTabState extends State<MeTab> {
 
   Future<void> _load() async {
     final s = await _repo.getOverallStats();
+    final aiWrong = (await _repo.getQuestions(wrongOnly: true)).where((q) => q.isAiGenerated).length;
+    final aiFavorite = (await _repo.getQuestions(favoriteOnly: true)).where((q) => q.isAiGenerated).length;
+    s['wrongActive'] = ((s['wrongActive'] as num?)?.toInt() ?? 0) + aiWrong;
+    s['favorites'] = ((s['favorites'] as num?)?.toInt() ?? 0) + aiFavorite;
     if (!mounted) return;
     setState(() => _stats = s);
   }
@@ -3980,7 +3992,8 @@ class _WrongBookScreenState extends State<WrongBookScreen> {
                                 if (mounted) _load();
                               },
                               title: Text(q.stem, maxLines: 3, overflow: TextOverflow.ellipsis),
-                              subtitle: Text('${q.subject} · 错 $w 次 · 答案 ${q.answer}', maxLines: 2, overflow: TextOverflow.ellipsis),
+                              subtitle: Text('${q.subject}${q.isAiGenerated ? ' · AI 出题' : ''} · 错 $w 次 · 答案 ${q.answer}',
+                                  maxLines: 2, overflow: TextOverflow.ellipsis),
                               trailing: IconButton(
                                 tooltip: '移出错题本',
                                 icon: const Icon(Icons.remove_circle_outline),
@@ -4090,7 +4103,7 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
                                 if (mounted) _load();
                               },
                               title: Text(q.stem, maxLines: 3, overflow: TextOverflow.ellipsis),
-                              subtitle: Text('${q.subject} · ${q.typeLabel}'),
+                              subtitle: Text('${q.subject}${q.isAiGenerated ? ' · AI 出题' : ''} · ${q.typeLabel}'),
                               trailing: IconButton(
                                 icon: const Icon(Icons.star),
                                 onPressed: () async {
