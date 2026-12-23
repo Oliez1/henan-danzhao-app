@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
 import 'core.dart';
+import 'material_text.dart';
 import 'scratchpad.dart';
 
 Future<void> main() async {
@@ -202,6 +203,8 @@ String modeLabel(String mode) {
       return '只练没做过';
     case 'select':
       return '筛选练习';
+    case 'ai':
+      return 'AI 出题';
     default:
       return '随机刷题';
   }
@@ -244,44 +247,6 @@ String formatScore(num? value) {
   return value.toStringAsFixed(1);
 }
 
-/// 只用于显示排版：按原段落分段；超长段落在句号/问号处拆开，不删改原文。
-List<String> _materialParagraphs(String text) {
-  final normalized = text.replaceAll('\r\n', '\n').replaceAll('\r', '\n').trim();
-  if (normalized.isEmpty) return [];
-  final blocks = normalized
-      .split(RegExp(r'\n\s*\n'))
-      .map((e) => e.trim())
-      .where((e) => e.isNotEmpty)
-      .toList();
-  final result = <String>[];
-  for (final block in blocks) {
-    final clean = block.replaceAll(RegExp(r'\n+'), ' ').trim();
-    if (clean.length <= 240) {
-      result.add(clean);
-      continue;
-    }
-    final sentences = RegExp(r'[^。！？!?；;]+[。！？!?；;]?')
-        .allMatches(clean)
-        .map((m) => m.group(0)!.trim())
-        .where((e) => e.isNotEmpty)
-        .toList();
-    if (sentences.length <= 1) {
-      result.add(clean);
-      continue;
-    }
-    var current = '';
-    for (final sentence in sentences) {
-      if (current.isNotEmpty && current.length + sentence.length > 240) {
-        result.add(current);
-        current = '';
-      }
-      current += sentence;
-    }
-    if (current.isNotEmpty) result.add(current);
-  }
-  return result;
-}
-
 class QuestionHeader extends StatelessWidget {
   final Question question;
   final VoidCallback? onScratch;
@@ -310,7 +275,13 @@ class QuestionHeader extends StatelessWidget {
               label: Text('${question.points} 分', style: const TextStyle(fontSize: 12)),
               visualDensity: VisualDensity.compact,
             ),
-            if (!question.isOriginal)
+            if (question.isAiGenerated)
+              Chip(
+                label: const Text('AI 出题', style: TextStyle(fontSize: 12)),
+                backgroundColor: color.tertiaryContainer,
+                visualDensity: VisualDensity.compact,
+              )
+            else if (!question.isOriginal)
               Chip(
                 label: const Text('补充题（非原题）', style: TextStyle(fontSize: 12)),
                 backgroundColor: color.tertiaryContainer,
@@ -325,7 +296,15 @@ class QuestionHeader extends StatelessWidget {
               ),
           ],
         ),
-        if (!question.isOriginal && question.supplementNote != null)
+        if (question.isAiGenerated)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Text(
+              'AI 现场出题，仅用于本次练习，不进入正式题库/试卷。',
+              style: TextStyle(fontSize: 12, color: color.onSurfaceVariant),
+            ),
+          )
+        else if (!question.isOriginal && question.supplementNote != null)
           Padding(
             padding: const EdgeInsets.only(top: 4),
             child: Text(
@@ -368,34 +347,11 @@ class QuestionBody extends StatelessWidget {
     final answer = question.answer.toUpperCase();
     final selectedLetters = selected.replaceAll(RegExp(r'[^A-Z]'), '').split('')..sort();
     final answerLetters = answer.replaceAll(RegExp(r'[^A-Z]'), '').split('')..sort();
-    final materialParagraphs = question.material == null ? <String>[] : _materialParagraphs(question.material!);
-
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        if (materialParagraphs.isNotEmpty)
-          Container(
-            width: double.infinity,
-            margin: const EdgeInsets.only(bottom: 14),
-            padding: const EdgeInsets.all(16),
-            decoration: BoxDecoration(
-              color: color.surfaceContainerHighest,
-              borderRadius: BorderRadius.circular(10),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                for (var i = 0; i < materialParagraphs.length; i++)
-                  Padding(
-                    padding: EdgeInsets.only(bottom: i == materialParagraphs.length - 1 ? 0 : 12),
-                    child: SelectableText(
-                      materialParagraphs[i],
-                      style: const TextStyle(fontSize: 17, height: 1.9, letterSpacing: 0.2),
-                    ),
-                  ),
-              ],
-            ),
-          ),
+        if (question.material != null && question.material!.trim().isNotEmpty)
+          MaterialTextBlock(question: question),
         if (question.imagePaths.isNotEmpty)
           Column(
             children: question.imagePaths.map((path) {
@@ -557,10 +513,182 @@ class FeedbackCard extends StatelessWidget {
 // ---------------------------------------------------------------------------
 // AI 讲解弹窗
 // ---------------------------------------------------------------------------
+class AiFollowUpPanel extends StatefulWidget {
+  final Question question;
+  final String userAnswer;
+  final String existingContent;
+  final bool enabled;
+  const AiFollowUpPanel({
+    super.key,
+    required this.question,
+    required this.userAnswer,
+    required this.existingContent,
+    this.enabled = true,
+  });
+
+  @override
+  State<AiFollowUpPanel> createState() => _AiFollowUpPanelState();
+}
+
+class _AiFollowUpPanelState extends State<AiFollowUpPanel> {
+  final _input = TextEditingController();
+  final List<Map<String, String>> _messages = [];
+  StreamSubscription<String>? _sub;
+  String _streaming = '';
+  String _error = '';
+  bool _sending = false;
+
+  @override
+  void dispose() {
+    _sub?.cancel();
+    _input.dispose();
+    super.dispose();
+  }
+
+  Future<void> _send() async {
+    final text = _input.text.trim();
+    if (text.isEmpty || _sending || !widget.enabled) return;
+    final app = context.read<AppState>();
+    if (!app.aiConfigured) {
+      setState(() => _error = '未配置 AI，请到“我 → 设置 → AI 服务”填写配置。');
+      return;
+    }
+    final prior = _messages.map((m) => {'role': m['role']!, 'content': m['content']!}).toList();
+    setState(() {
+      _messages.add({'role': 'user', 'content': text});
+      _input.clear();
+      _sending = true;
+      _streaming = '';
+      _error = '';
+    });
+    _sub?.cancel();
+    _sub = AiService(app).followUp(
+      q: widget.question,
+      userAnswer: widget.userAnswer,
+      existingContent: widget.existingContent,
+      history: prior,
+      question: text,
+    ).listen(
+      (chunk) {
+        if (!mounted) return;
+        setState(() => _streaming += chunk);
+      },
+      onError: (e) {
+        if (!mounted) return;
+        setState(() {
+          _sending = false;
+          _streaming = '';
+          _error = '追问失败：$e';
+          _sub = null;
+        });
+      },
+      onDone: () {
+        final reply = _streaming.trim();
+        if (!mounted) return;
+        setState(() {
+          _sending = false;
+          _streaming = '';
+          _sub = null;
+          if (reply.isNotEmpty) _messages.add({'role': 'assistant', 'content': reply});
+        });
+      },
+    );
+  }
+
+  void _clear() {
+    _sub?.cancel();
+    _sub = null;
+    _input.clear();
+    setState(() {
+      _messages.clear();
+      _streaming = '';
+      _error = '';
+      _sending = false;
+    });
+  }
+
+  Widget _bubble(ThemeData theme, String role, String content) {
+    final user = role == 'user';
+    return Align(
+      alignment: user ? Alignment.centerRight : Alignment.centerLeft,
+      child: Container(
+        constraints: const BoxConstraints(maxWidth: 310),
+        margin: const EdgeInsets.only(top: 6),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        decoration: BoxDecoration(
+          color: user ? theme.colorScheme.primaryContainer : theme.colorScheme.surfaceContainerHighest,
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: SelectableText(content, style: const TextStyle(fontSize: 14, height: 1.5)),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final busy = _sending;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Divider(height: 24),
+        Row(
+          children: [
+            const Icon(Icons.chat_outlined, size: 18),
+            const SizedBox(width: 6),
+            const Text('继续追问', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 14)),
+            const Spacer(),
+            if (_messages.isNotEmpty || _streaming.isNotEmpty)
+              TextButton(onPressed: busy ? null : _clear, child: const Text('清空追问')),
+          ],
+        ),
+        if (_messages.isEmpty && _streaming.isEmpty && _error.isEmpty)
+          Text('可以追问为什么、易错点或换一种讲法；会带上原题、我的答案和上面的内容。',
+              style: TextStyle(fontSize: 12, color: theme.colorScheme.onSurfaceVariant)),
+        for (final m in _messages) _bubble(theme, m['role'] ?? 'assistant', m['content'] ?? ''),
+        if (_streaming.isNotEmpty || busy) _bubble(theme, 'assistant', _streaming.isEmpty ? '正在思考...' : _streaming),
+        if (_error.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: SelectableText(_error, style: TextStyle(fontSize: 12, color: theme.colorScheme.error)),
+          ),
+        const SizedBox(height: 8),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.end,
+          children: [
+            Expanded(
+              child: TextField(
+                controller: _input,
+                enabled: widget.enabled && !busy,
+                minLines: 1,
+                maxLines: 3,
+                decoration: InputDecoration(
+                  hintText: widget.enabled ? '继续追问...' : '讲解完成后再追问',
+                  border: const OutlineInputBorder(),
+                  isDense: true,
+                ),
+              ),
+            ),
+            const SizedBox(width: 6),
+            IconButton.filled(
+              tooltip: '发送追问',
+              onPressed: widget.enabled && !busy ? _send : null,
+              icon: busy
+                  ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                  : const Icon(Icons.send_rounded, size: 18),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
 class AiExplanationSheet extends StatefulWidget {
   final Question question;
   final AppState app;
-  const AiExplanationSheet({super.key, required this.question, required this.app});
+  final String userAnswer;
+  const AiExplanationSheet({super.key, required this.question, required this.app, this.userAnswer = ''});
 
   @override
   State<AiExplanationSheet> createState() => _AiExplanationSheetState();
@@ -624,11 +752,22 @@ class _AiExplanationSheetState extends State<AiExplanationSheet> {
               const Divider(),
               Expanded(
                 child: SingleChildScrollView(
-                  child: _error != null
-                      ? SelectableText('讲解失败：$_error', style: TextStyle(color: Theme.of(context).colorScheme.error))
-                      : text.isEmpty
-                          ? const Center(child: Text('正在生成讲解...'))
-                          : SelectableText(text, style: const TextStyle(fontSize: 16, height: 1.6)),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _error != null
+                          ? SelectableText('讲解失败：$_error', style: TextStyle(color: Theme.of(context).colorScheme.error))
+                          : text.isEmpty
+                              ? const Center(child: Text('正在生成讲解...'))
+                              : SelectableText(text, style: const TextStyle(fontSize: 16, height: 1.6)),
+                      if (_done && _error == null && text.isNotEmpty)
+                        AiFollowUpPanel(
+                          question: widget.question,
+                          userAnswer: widget.userAnswer,
+                          existingContent: text,
+                        ),
+                    ],
+                  ),
                 ),
               ),
             ],
@@ -639,7 +778,7 @@ class _AiExplanationSheetState extends State<AiExplanationSheet> {
   }
 }
 
-void showAiExplanation(BuildContext context, Question question, AppState app) {
+void showAiExplanation(BuildContext context, Question question, AppState app, {String userAnswer = ''}) {
   if (!app.aiConfigured) {
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(content: Text('未配置 AI。请到“我 → 设置”填写 Base URL、API Key 和模型名。')),
@@ -649,7 +788,7 @@ void showAiExplanation(BuildContext context, Question question, AppState app) {
   showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
-    builder: (_) => AiExplanationSheet(question: question, app: app),
+    builder: (_) => AiExplanationSheet(question: question, app: app, userAnswer: userAnswer),
   );
 }
 
@@ -672,6 +811,10 @@ class _PracticeTabState extends State<PracticeTab> {
   int _due = 0;
   int _wrong = 0;
   int _favorite = 0;
+  int _todayTotal = 0;
+  int _yesterdayTotal = 0;
+  double? _todayAccuracy;
+  double? _yesterdayAccuracy;
 
   @override
   void initState() {
@@ -683,6 +826,7 @@ class _PracticeTabState extends State<PracticeTab> {
     setState(() => _loading = true);
     final qs = await _repo.getQuestions(subject: _subject);
     final states = await _repo.getAllStates();
+    final today = await _repo.getTodayStats();
     final now = DateTime.now().toUtc();
     var seen = 0, due = 0, wrong = 0, favorite = 0;
     for (final q in qs) {
@@ -701,6 +845,10 @@ class _PracticeTabState extends State<PracticeTab> {
       _due = due;
       _wrong = wrong;
       _favorite = favorite;
+      _todayTotal = (today['todayTotal'] as num?)?.toInt() ?? 0;
+      _yesterdayTotal = (today['yesterdayTotal'] as num?)?.toInt() ?? 0;
+      _todayAccuracy = today['todayAccuracy'] as double?;
+      _yesterdayAccuracy = today['yesterdayAccuracy'] as double?;
       _loading = false;
     });
   }
@@ -714,6 +862,12 @@ class _PracticeTabState extends State<PracticeTab> {
     if (mounted) _load();
   }
 
+  Future<void> _refreshHome() async {
+    await _load();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已刷新今日统计')));
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -722,6 +876,8 @@ class _PracticeTabState extends State<PracticeTab> {
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 28),
       children: [
         _heroCard(theme, pct),
+        const SizedBox(height: 16),
+        _todayCard(theme),
         const SizedBox(height: 16),
         _subjectSelector(theme),
         const SizedBox(height: 14),
@@ -875,6 +1031,86 @@ class _PracticeTabState extends State<PracticeTab> {
                 ),
               ],
             ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  String _accuracyText(double? value) => value == null ? '—' : '${(value * 100).round()}%';
+
+  Widget _todayCard(ThemeData theme) {
+    final diff = _todayTotal - _yesterdayTotal;
+    final countCompare = _yesterdayTotal == 0 && _todayTotal == 0
+        ? '今天还没有作答'
+        : (_yesterdayTotal == 0
+            ? '昨日暂无记录'
+            : (diff == 0
+                ? '与昨日相同'
+                : (diff > 0 ? '比昨日多 $diff 题' : '比昨日少 ${-diff} 题')));
+    String accuracyCompare;
+    if (_todayAccuracy == null || _yesterdayAccuracy == null) {
+      accuracyCompare = '正确率暂无可比数据';
+    } else {
+      final d = ((_todayAccuracy! - _yesterdayAccuracy!) * 100).round();
+      accuracyCompare = d == 0
+          ? '正确率与昨日持平'
+          : (d > 0 ? '正确率升 $d 个百分点' : '正确率降 ${-d} 个百分点');
+    }
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surface,
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: theme.colorScheme.outlineVariant.withOpacity(0.5)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.today_rounded, size: 20, color: Color(0xFF0EA5E9)),
+              const SizedBox(width: 8),
+              Text('今日统计', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: theme.colorScheme.onSurface)),
+              const Spacer(),
+              IconButton(
+                tooltip: '刷新今日统计',
+                visualDensity: VisualDensity.compact,
+                onPressed: _loading ? null : _refreshHome,
+                icon: const Icon(Icons.refresh_rounded),
+              ),
+            ],
+          ),
+          Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('今日刷题', style: TextStyle(fontSize: 12, color: theme.colorScheme.onSurfaceVariant)),
+                    const SizedBox(height: 4),
+                    Text('$_todayTotal 题', style: TextStyle(fontSize: 25, fontWeight: FontWeight.w800, color: theme.colorScheme.onSurface)),
+                    Text(countCompare, style: TextStyle(fontSize: 12, color: theme.colorScheme.onSurfaceVariant)),
+                  ],
+                ),
+              ),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('今日正确率', style: TextStyle(fontSize: 12, color: theme.colorScheme.onSurfaceVariant)),
+                    const SizedBox(height: 4),
+                    Text(_accuracyText(_todayAccuracy), style: TextStyle(fontSize: 25, fontWeight: FontWeight.w800, color: theme.colorScheme.onSurface)),
+                    Text(accuracyCompare, style: TextStyle(fontSize: 12, color: theme.colorScheme.onSurfaceVariant)),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            '按作答次数统计；刷新只重新读取统计，不会清空正在做的试卷进度。',
+            style: TextStyle(fontSize: 11, color: theme.colorScheme.onSurfaceVariant),
           ),
         ],
       ),
@@ -1068,7 +1304,8 @@ class PracticeScreen extends StatefulWidget {
   final String? subject;
   final String? paperId;
   final String? type;
-  const PracticeScreen({super.key, this.mode = 'random', this.subject, this.paperId, this.type});
+  final List<Question>? fixedQuestions;
+  const PracticeScreen({super.key, this.mode = 'random', this.subject, this.paperId, this.type, this.fixedQuestions});
 
   @override
   State<PracticeScreen> createState() => _PracticeScreenState();
@@ -1089,6 +1326,7 @@ class _PracticeScreenState extends State<PracticeScreen> {
       subject: widget.subject,
       paperId: widget.paperId,
       type: widget.type,
+      fixedQuestions: widget.fixedQuestions,
     );
     _controller.start();
   }
@@ -1273,7 +1511,12 @@ class _PracticeScreenState extends State<PracticeScreen> {
                               children: [
                                 Expanded(
                                   child: OutlinedButton.icon(
-                                    onPressed: () => showAiExplanation(context, q, app),
+                                    onPressed: () => showAiExplanation(
+                                      context,
+                                      q,
+                                      app,
+                                      userAnswer: c.lastUserAnswer ?? _selected ?? _textController.text,
+                                    ),
                                     icon: const Icon(Icons.auto_awesome),
                                     label: const Text('AI 讲解'),
                                   ),
@@ -1954,6 +2197,74 @@ class _PaperSessionScreenState extends State<PaperSessionScreen> {
   }
 }
 
+class PaperQuestionDetailScreen extends StatelessWidget {
+  final Question question;
+  final String userAnswer;
+  final String status;
+  final AiGradeResult? grade;
+  const PaperQuestionDetailScreen({
+    super.key,
+    required this.question,
+    required this.userAnswer,
+    required this.status,
+    this.grade,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final correct = status == 'correct' ? true : (status == 'wrong' ? false : null);
+    final feedback = grade == null
+        ? null
+        : [
+            'AI 得分 ${formatScore(grade!.score)} / ${formatScore(grade!.maxScore)}',
+            if (grade!.hitPoints.isNotEmpty) '命中：${grade!.hitPoints.join('；')}',
+            if (grade!.missedPoints.isNotEmpty) '漏掉：${grade!.missedPoints.join('；')}',
+            if (grade!.issues.isNotEmpty) '问题：${grade!.issues}',
+            if (grade!.improvement.isNotEmpty) '怎么改：${grade!.improvement}',
+          ].join('\n');
+    return Scaffold(
+      appBar: AppBar(title: Text('第 ${question.paperOrder} 题')),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          QuestionBody(
+            question: question,
+            options: question.options,
+            selectedAnswer: userAnswer,
+            showFeedback: true,
+            correct: correct,
+            enabled: false,
+          ),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: theme.colorScheme.surfaceContainerHighest,
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: SelectableText(
+              '我的答案：${userAnswer.trim().isEmpty ? '（未作答）' : userAnswer}',
+              style: const TextStyle(fontSize: 15, height: 1.5),
+            ),
+          ),
+          if (status == 'pending')
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text('这道主观题还没 AI 批改，不按错误处理。', style: TextStyle(color: theme.colorScheme.onSurfaceVariant)),
+            ),
+          FeedbackCard(
+            question: question,
+            correct: correct,
+            userAnswer: userAnswer,
+            aiFeedback: feedback,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class PaperResultScreen extends StatefulWidget {
   final PaperResult result;
   const PaperResultScreen({super.key, required this.result});
@@ -2046,6 +2357,136 @@ class _PaperResultScreenState extends State<PaperResultScreen> {
     );
   }
 
+  String _answerStatus(Question q) {
+    final ua = (_result.answers[q.id] ?? '').trim();
+    if (ua.isEmpty) return 'unanswered';
+    if (q.isAiSubjective) {
+      final g = _result.aiGrades[q.id];
+      if (g == null) return 'pending';
+      final max = g.maxScore > 0 ? g.maxScore : q.points.toDouble();
+      return g.score >= max * 0.6 ? 'correct' : 'wrong';
+    }
+    return Grader.check(q, ua) ? 'correct' : 'wrong';
+  }
+
+  int _answerCount(String status) => _result.questions.where((q) => _answerStatus(q) == status).length;
+
+  Widget _answerTile(BuildContext context, Question q) {
+    final status = _answerStatus(q);
+    final Color color;
+    switch (status) {
+      case 'correct':
+        color = const Color(0xFF16A34A);
+        break;
+      case 'wrong':
+        color = const Color(0xFFDC2626);
+        break;
+      case 'pending':
+        color = const Color(0xFFD97706);
+        break;
+      default:
+        color = const Color(0xFF94A3B8);
+    }
+    return InkWell(
+      borderRadius: BorderRadius.circular(8),
+      onTap: () => Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => PaperQuestionDetailScreen(
+            question: q,
+            userAnswer: _result.answers[q.id] ?? '',
+            status: status,
+            grade: _result.aiGrades[q.id],
+          ),
+        ),
+      ),
+      child: Container(
+        width: 38,
+        height: 38,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: color.withOpacity(0.16),
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: color.withOpacity(0.7), width: 1.2),
+        ),
+        child: Text(
+          '${q.paperOrder}',
+          style: TextStyle(fontSize: 13, fontWeight: FontWeight.w800, color: color),
+        ),
+      ),
+    );
+  }
+
+  Widget _answerCardSection(BuildContext context) {
+    final correct = _answerCount('correct');
+    final wrong = _answerCount('wrong');
+    final unanswered = _answerCount('unanswered');
+    final pending = _answerCount('pending');
+    final theme = Theme.of(context);
+    return Card(
+      margin: const EdgeInsets.only(top: 12),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Text('答题卡', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+                const Spacer(),
+                Text('点题号看完整题目', style: TextStyle(fontSize: 12, color: theme.colorScheme.onSurfaceVariant)),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Text(
+              '答对 $correct 题 / 答错 $wrong 题 / 未答 $unanswered 题${pending > 0 ? ' / 待批改 $pending 题' : ''}',
+              style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 7,
+              runSpacing: 7,
+              children: [for (final q in _result.questions) _answerTile(context, q)],
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                _legendDot(const Color(0xFF16A34A), '正确'),
+                const SizedBox(width: 10),
+                _legendDot(const Color(0xFFDC2626), '错误'),
+                const SizedBox(width: 10),
+                _legendDot(const Color(0xFF94A3B8), '未答'),
+                if (pending > 0) ...[
+                  const SizedBox(width: 10),
+                  _legendDot(const Color(0xFFD97706), '待批改'),
+                ],
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _legendDot(Color color, String label) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(width: 9, height: 9, decoration: BoxDecoration(color: color, shape: BoxShape.circle)),
+        const SizedBox(width: 4),
+        Text(label, style: const TextStyle(fontSize: 11)),
+      ],
+    );
+  }
+
+  String _gradeContext(AiGradeResult g) {
+    final b = StringBuffer('AI 批改得分：${formatScore(g.score)} / ${formatScore(g.maxScore)}\n');
+    if (g.hitPoints.isNotEmpty) b.writeln('命中得分点：${g.hitPoints.join('；')}');
+    if (g.missedPoints.isNotEmpty) b.writeln('漏掉的点：${g.missedPoints.join('；')}');
+    if (g.issues.isNotEmpty) b.writeln('问题在哪：${g.issues}');
+    if (g.improvement.isNotEmpty) b.writeln('怎么改：${g.improvement}');
+    return b.toString();
+  }
+
   Widget _aiQuestionCard(BuildContext context, Question q) {
     final grade = _result.aiGrades[q.id];
     final err = _result.aiErrors[q.id];
@@ -2082,6 +2523,11 @@ class _PaperResultScreenState extends State<PaperResultScreen> {
                   padding: const EdgeInsets.only(top: 6),
                   child: Text('怎么改：${grade.improvement}', style: const TextStyle(fontSize: 13, height: 1.45)),
                 ),
+              AiFollowUpPanel(
+                question: q,
+                userAnswer: ua,
+                existingContent: _gradeContext(grade),
+              ),
             ] else if (err != null)
               Text('待批改：$err', style: TextStyle(color: theme.colorScheme.error, fontSize: 13))
             else
@@ -2138,6 +2584,7 @@ class _PaperResultScreenState extends State<PaperResultScreen> {
               ),
             ),
           ),
+          _answerCardSection(context),
           if (result.hasSubjective) ...[
             const SizedBox(height: 12),
             FilledButton.icon(
@@ -2286,6 +2733,762 @@ class _SelectTabState extends State<SelectTab> {
 // ---------------------------------------------------------------------------
 // Tab 5：我
 // ---------------------------------------------------------------------------
+class AiQaScreen extends StatefulWidget {
+  const AiQaScreen({super.key});
+
+  @override
+  State<AiQaScreen> createState() => _AiQaScreenState();
+}
+
+class _AiQaScreenState extends State<AiQaScreen> {
+  final _repo = QuestionRepository();
+  final _input = TextEditingController();
+  final _scroll = ScrollController();
+  final List<Map<String, String>> _messages = [];
+  final subjects = const ['语文', '数学', '职测', '英语'];
+  String _subject = '职测';
+  int? _chatId;
+  bool _loadingChat = false;
+  bool _sending = false;
+  String _streaming = '';
+  String _error = '';
+  StreamSubscription<String>? _sub;
+
+  @override
+  void dispose() {
+    _sub?.cancel();
+    _input.dispose();
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  void _scrollToBottom() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scroll.hasClients) return;
+      _scroll.animateTo(_scroll.position.maxScrollExtent,
+          duration: const Duration(milliseconds: 180), curve: Curves.easeOut);
+    });
+  }
+
+  void _newChat() {
+    _sub?.cancel();
+    setState(() {
+      _chatId = null;
+      _messages.clear();
+      _streaming = '';
+      _error = '';
+      _sending = false;
+      _input.clear();
+    });
+  }
+
+  Future<void> _openChat(Map<String, Object?> chat) async {
+    final id = (chat['id'] as num?)?.toInt();
+    if (id == null) return;
+    _sub?.cancel();
+    setState(() {
+      _loadingChat = true;
+      _error = '';
+      _chatId = id;
+      _subject = (chat['subject'] as String?) ?? _subject;
+    });
+    final rows = await _repo.getAiChatMessages(id);
+    if (!mounted || _chatId != id) return;
+    setState(() {
+      _messages
+        ..clear()
+        ..addAll(rows.map((r) => {
+              'role': (r['role'] ?? 'assistant').toString(),
+              'content': (r['content'] ?? '').toString(),
+            }));
+      _loadingChat = false;
+      _streaming = '';
+    });
+    _scrollToBottom();
+  }
+
+  Future<void> _showHistory() async {
+    final chats = await _repo.getAiChats();
+    if (!mounted) return;
+    final selected = await showModalBottomSheet<Map<String, Object?>>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => SafeArea(
+        child: SizedBox(
+          height: MediaQuery.of(ctx).size.height * 0.62,
+          child: Column(
+            children: [
+              const Padding(
+                padding: EdgeInsets.all(14),
+                child: Text('历史对话', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+              ),
+              const Divider(height: 1),
+              Expanded(
+                child: chats.isEmpty
+                    ? const Center(child: Text('还没有历史对话'))
+                    : ListView.builder(
+                        itemCount: chats.length,
+                        itemBuilder: (_, i) {
+                          final c = chats[i];
+                          return ListTile(
+                            leading: const Icon(Icons.chat_bubble_outline),
+                            title: Text((c['title'] ?? '新对话').toString(), maxLines: 2, overflow: TextOverflow.ellipsis),
+                            subtitle: Text('${c['subject'] ?? ''} · ${formatDate(c['updated_at'])}'),
+                            onTap: () => Navigator.of(ctx).pop(c),
+                          );
+                        },
+                      ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (selected != null && mounted) await _openChat(selected);
+  }
+
+  Future<void> _send() async {
+    final text = _input.text.trim();
+    if (text.isEmpty || _sending) return;
+    final app = context.read<AppState>();
+    if (!app.aiConfigured) {
+      setState(() => _error = '未配置 AI。请到“我 → 设置 → AI 服务”填写配置。');
+      return;
+    }
+    if (_chatId == null) {
+      final id = await _repo.createAiChat(_subject);
+      if (!mounted) return;
+      _chatId = id;
+    }
+    final id = _chatId!;
+    await _repo.addAiChatMessage(id, 'user', text);
+    if (!mounted) return;
+    final userMsg = {'role': 'user', 'content': text};
+    setState(() {
+      _messages.add(userMsg);
+      _input.clear();
+      _sending = true;
+      _error = '';
+      _streaming = '';
+    });
+    _scrollToBottom();
+    final history = _messages
+        .where((m) => m['role'] == 'user' || m['role'] == 'assistant')
+        .map((m) => {'role': m['role']!, 'content': m['content']!})
+        .toList();
+    _sub?.cancel();
+    _sub = AiService(app).qaStream(_subject, history).listen(
+      (chunk) {
+        if (!mounted) return;
+        setState(() => _streaming += chunk);
+        _scrollToBottom();
+      },
+      onError: (e) {
+        if (!mounted) return;
+        setState(() {
+          _sending = false;
+          _streaming = '';
+          _error = '回答失败：$e';
+          _sub = null;
+        });
+      },
+      onDone: () async {
+        final reply = _streaming.trim();
+        if (!mounted) return;
+        setState(() {
+          _streaming = '';
+          _sending = false;
+          _sub = null;
+          if (reply.isNotEmpty) _messages.add({'role': 'assistant', 'content': reply});
+        });
+        if (reply.isNotEmpty) await _repo.addAiChatMessage(id, 'assistant', reply);
+        _scrollToBottom();
+      },
+    );
+  }
+
+  Widget _bubble(ThemeData theme, String role, String content) {
+    final isUser = role == 'user';
+    return Align(
+      alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
+      child: Container(
+        constraints: const BoxConstraints(maxWidth: 300),
+        margin: const EdgeInsets.only(bottom: 10),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        decoration: BoxDecoration(
+          color: isUser ? theme.colorScheme.primaryContainer : theme.colorScheme.surfaceContainerHighest,
+          borderRadius: BorderRadius.circular(16),
+        ),
+        child: SelectableText(content, style: const TextStyle(fontSize: 15, height: 1.55)),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final showStreaming = _streaming.isNotEmpty || _sending;
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('AI 问答'),
+        actions: [
+          IconButton(tooltip: '历史记录', icon: const Icon(Icons.history_rounded), onPressed: _showHistory),
+          IconButton(tooltip: '新建对话', icon: const Icon(Icons.add_comment_outlined), onPressed: _newChat),
+        ],
+      ),
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+            child: Wrap(
+              spacing: 8,
+              children: subjects.map((s) => ChoiceChip(
+                label: Text(s),
+                selected: _subject == s,
+                onSelected: (_) {
+                  if (_sending) return;
+                  if (_messages.isNotEmpty) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('要换科目请先点右上角“新建对话”')),
+                    );
+                    return;
+                  }
+                  setState(() => _subject = s);
+                },
+              )).toList(),
+            ),
+          ),
+          if (_error.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
+              child: Text(_error, style: TextStyle(color: theme.colorScheme.error, fontSize: 12)),
+            ),
+          Expanded(
+            child: _loadingChat
+                ? const Center(child: CircularProgressIndicator())
+                : (_messages.isEmpty && !showStreaming)
+                    ? Center(
+                        child: Padding(
+                          padding: const EdgeInsets.all(24),
+                          child: Text('选择科目，输入你的问题，开始自由提问。',
+                              textAlign: TextAlign.center, style: TextStyle(color: theme.colorScheme.onSurfaceVariant)),
+                        ),
+                      )
+                    : ListView(
+                        controller: _scroll,
+                        padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+                        children: [
+                          for (final m in _messages) _bubble(theme, m['role'] ?? 'assistant', m['content'] ?? ''),
+                          if (showStreaming) _bubble(theme, 'assistant', _streaming.isEmpty ? '正在思考...' : _streaming),
+                        ],
+                      ),
+          ),
+          SafeArea(
+            top: false,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _input,
+                      enabled: !_sending,
+                      minLines: 1,
+                      maxLines: 4,
+                      decoration: const InputDecoration(
+                        hintText: '输入问题，多轮对话会保留上下文',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  IconButton.filled(
+                    tooltip: '发送',
+                    onPressed: _sending ? null : _send,
+                    icon: _sending
+                        ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                        : const Icon(Icons.send_rounded),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class AiGenerateScreen extends StatefulWidget {
+  const AiGenerateScreen({super.key});
+
+  @override
+  State<AiGenerateScreen> createState() => _AiGenerateScreenState();
+}
+
+class _AiGenerateScreenState extends State<AiGenerateScreen> {
+  final _repo = QuestionRepository();
+  static const types = ['single', 'multiple', 'judge', 'fill', 'short', 'solve', 'essay'];
+  static const difficulties = ['简单', '中等', '困难'];
+  static const counts = [1, 2, 3, 5, 10, 15, 20];
+  String _subject = '职测';
+  String _type = 'single';
+  String _difficulty = '中等';
+  int _count = 5;
+  bool _generating = false;
+  String _error = '';
+  List<Question> _questions = [];
+  List<Map<String, Object?>> _batches = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _loadBatches();
+  }
+
+  Future<void> _loadBatches() async {
+    final rows = await _repo.getAiQuestionBatches();
+    if (!mounted) return;
+    setState(() => _batches = rows);
+  }
+
+  int _defaultPoints(String type) {
+    switch (type) {
+      case 'multiple':
+        return 3;
+      case 'fill':
+        return 3;
+      case 'short':
+        return 5;
+      case 'solve':
+        return 10;
+      case 'essay':
+        return 20;
+      default:
+        return 2;
+    }
+  }
+
+  Question _toQuestion(Map<String, dynamic> m, String batchId, int i) {
+    final type = _type;
+    final isSubjective = type == 'short' || type == 'solve' || type == 'essay';
+    final isChoice = type == 'single' || type == 'multiple' || type == 'judge';
+    final options = <QuestionOption>[];
+    final rawOptions = m['options'];
+    if (!isSubjective && rawOptions is List) {
+      for (final e in rawOptions) {
+        if (e is Map) {
+          final key = (e['key'] ?? '').toString().trim();
+          final text = (e['text'] ?? '').toString().trim();
+          if (key.isNotEmpty && text.isNotEmpty) options.add(QuestionOption(key: key, text: text));
+        }
+      }
+    }
+    final answer = (m['answer'] ?? '').toString().trim();
+    if (isChoice && options.isEmpty) {
+      throw const FormatException('AI 返回的选择题缺少选项，请重新生成');
+    }
+    if (isChoice && answer.isEmpty) {
+      throw const FormatException('AI 返回的选择题缺少答案，请重新生成');
+    }
+    final accepted = <String>[];
+    final rawAccepted = m['accepted_answers'];
+    if (rawAccepted is List) {
+      for (final e in rawAccepted) {
+        final t = e.toString().trim();
+        if (t.isNotEmpty) accepted.add(t);
+      }
+    }
+    if (accepted.isEmpty && !isSubjective) accepted.add(answer);
+    final rawPoints = m['points'];
+    var points = _defaultPoints(type);
+    if (rawPoints is num && rawPoints > 0) points = rawPoints.round();
+    if (points < 1) points = 1;
+    if (points > 100) points = 100;
+    final material = (m['material'] ?? '').toString().trim();
+    return Question(
+      id: 'AI-$batchId-${i + 1}',
+      subject: _subject,
+      paperId: batchId,
+      paperName: 'AI 出题',
+      paperOrder: i + 1,
+      type: type,
+      typeLabel: typeLabelOf(type),
+      stem: (m['stem'] ?? '').toString().trim(),
+      material: material.isEmpty ? null : material,
+      options: options,
+      answer: answer,
+      acceptedAnswers: accepted,
+      explanation: (m['explanation'] ?? '').toString().trim(),
+      imagePath: null,
+      imagePaths: const [],
+      chapter: 'AI 出题',
+      topic: _difficulty,
+      points: points,
+      answerType: isSubjective ? 'reference' : (type == 'fill' ? 'text' : 'key'),
+      gradingMode: isSubjective ? 'ai' : 'auto',
+      isAutoGradable: !isSubjective,
+      isOriginal: false,
+      bankVisible: false,
+      supplementNote: 'AI 现场出题，仅用于练习，不进入正式题库/试卷',
+      confidence: 'ai',
+      note: 'AI 现场出题',
+      source: 'AI 出题',
+      year: DateTime.now().year,
+      sourceUrl: '',
+    );
+  }
+
+  Future<void> _generate() async {
+    if (_generating) return;
+    final app = context.read<AppState>();
+    if (!app.aiConfigured) {
+      setState(() => _error = '未配置 AI。请到“我 → 设置 → AI 服务”填写配置。');
+      return;
+    }
+    setState(() {
+      _generating = true;
+      _error = '';
+    });
+    try {
+      final raw = await AiService(app).generateQuestions(
+        subject: _subject,
+        type: _type,
+        count: _count,
+        difficulty: _difficulty,
+      );
+      final batchId = 'AI-${DateTime.now().microsecondsSinceEpoch}';
+      final qs = <Question>[];
+      for (var i = 0; i < raw.length; i++) {
+        final q = _toQuestion(raw[i], batchId, i);
+        if (q.stem.isNotEmpty && q.answer.isNotEmpty) qs.add(q);
+      }
+      if (qs.isEmpty) throw Exception('AI 没有返回可用题目，请重试');
+      await _repo.saveAiQuestionBatch(
+        batchId: batchId,
+        subject: _subject,
+        type: _type,
+        count: qs.length,
+        difficulty: _difficulty,
+        questions: qs,
+      );
+      if (!mounted) return;
+      setState(() {
+        _questions = qs;
+        _generating = false;
+      });
+      await _loadBatches();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _generating = false;
+        _error = '出题失败：$e';
+      });
+    }
+  }
+
+  Future<void> _openBatch(Map<String, Object?> b) async {
+    final id = b['id'] as String?;
+    if (id == null) return;
+    final qs = await _repo.getAiQuestionsByBatch(id);
+    if (!mounted) return;
+    setState(() {
+      _questions = qs;
+      _subject = (b['subject'] as String?) ?? _subject;
+      _type = (b['type'] as String?) ?? _type;
+      _difficulty = (b['difficulty'] as String?) ?? _difficulty;
+      _error = '';
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Scaffold(
+      appBar: AppBar(title: const Text('AI 出题')),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          Text('让 AI 现场出题，生成后可以直接做；做错的题进入错题本，不写进正式试卷。',
+              style: TextStyle(fontSize: 13, color: theme.colorScheme.onSurfaceVariant)),
+          const SizedBox(height: 12),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                children: [
+                  DropdownButtonFormField<String>(
+                    value: _subject,
+                    decoration: const InputDecoration(labelText: '科目', border: OutlineInputBorder(), isDense: true),
+                    items: const ['语文', '数学', '职测', '英语']
+                        .map((s) => DropdownMenuItem(value: s, child: Text(s)))
+                        .toList(),
+                    onChanged: _generating ? null : (v) => setState(() => _subject = v ?? _subject),
+                  ),
+                  const SizedBox(height: 10),
+                  DropdownButtonFormField<String>(
+                    value: _type,
+                    decoration: const InputDecoration(labelText: '题型', border: OutlineInputBorder(), isDense: true),
+                    items: types.map((t) => DropdownMenuItem(value: t, child: Text(typeLabelOf(t)))).toList(),
+                    onChanged: _generating ? null : (v) => setState(() => _type = v ?? _type),
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: DropdownButtonFormField<int>(
+                          value: _count,
+                          decoration: const InputDecoration(labelText: '数量', border: OutlineInputBorder(), isDense: true),
+                          items: counts.map((n) => DropdownMenuItem(value: n, child: Text('$n 题'))).toList(),
+                          onChanged: _generating ? null : (v) => setState(() => _count = v ?? _count),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: DropdownButtonFormField<String>(
+                          value: _difficulty,
+                          decoration: const InputDecoration(labelText: '难度', border: OutlineInputBorder(), isDense: true),
+                          items: difficulties.map((d) => DropdownMenuItem(value: d, child: Text(d))).toList(),
+                          onChanged: _generating ? null : (v) => setState(() => _difficulty = v ?? _difficulty),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton.icon(
+                      onPressed: _generating ? null : _generate,
+                      icon: _generating
+                          ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                          : const Icon(Icons.auto_fix_high),
+                      label: Text(_generating ? 'AI 正在出题...' : '开始出题'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          if (_error.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 12),
+              child: Text(_error, style: TextStyle(color: theme.colorScheme.error)),
+            ),
+          if (_questions.isNotEmpty) ...[
+            const SizedBox(height: 14),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('当前 AI 题目：${_questions.length} 题（AI 出题）',
+                        style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
+                    const SizedBox(height: 6),
+                    Text('做题提交后会显示正确答案和解析；做错进入错题本。',
+                        style: TextStyle(fontSize: 12, color: theme.colorScheme.onSurfaceVariant)),
+                    const SizedBox(height: 8),
+                    for (var i = 0; i < _questions.length; i++)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 4),
+                        child: Text('${i + 1}. ${_questions[i].stem}',
+                            maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13)),
+                      ),
+                    const SizedBox(height: 8),
+                    SizedBox(
+                      width: double.infinity,
+                      child: FilledButton.icon(
+                        onPressed: () => Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => PracticeScreen(
+                              mode: 'ai',
+                              subject: _subject,
+                              fixedQuestions: _questions,
+                            ),
+                          ),
+                        ),
+                        icon: const Icon(Icons.play_arrow_rounded),
+                        label: Text('开始做题（${_questions.length} 题）'),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+          const SizedBox(height: 20),
+          Text('历史 AI 出题', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800, color: theme.colorScheme.onSurface)),
+          const SizedBox(height: 8),
+          if (_batches.isEmpty)
+            Text('还没有历史出题记录', style: TextStyle(fontSize: 13, color: theme.colorScheme.onSurfaceVariant))
+          else
+            for (final b in _batches)
+              Card(
+                child: ListTile(
+                  leading: const Icon(Icons.auto_awesome_outlined),
+                  title: Text('${b['subject']} · ${typeLabelOf(b['type']?.toString() ?? '')} · ${b['count']} 题'),
+                  subtitle: Text('${b['difficulty']} · ${formatDate(b['created_at'])}'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => _openBatch(b),
+                ),
+              ),
+        ],
+      ),
+    );
+  }
+}
+
+class StudyAnalysisScreen extends StatefulWidget {
+  const StudyAnalysisScreen({super.key});
+
+  @override
+  State<StudyAnalysisScreen> createState() => _StudyAnalysisScreenState();
+}
+
+class _StudyAnalysisScreenState extends State<StudyAnalysisScreen> {
+  final _repo = QuestionRepository();
+  bool _loading = true;
+  bool _analyzing = false;
+  bool _hasData = false;
+  String _summary = '';
+  String _result = '';
+  String _error = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _loadData();
+  }
+
+  String _pct(int correct, int total) => total == 0 ? '—' : '${(correct * 100 / total).round()}%（$correct/$total）';
+
+  Future<void> _loadData() async {
+    final overall = await _repo.getOverallStats();
+    final typeStats = (await _repo.getTypeStats())['rows'] ?? <Map<String, Object?>>[];
+    final chapterStats = await _repo.getChapterStats();
+    final papers = await _repo.getPaperHistory();
+    final daily = await _repo.getRecentDailyStats(days: 7);
+    final accuracy = ((overall['accuracy'] as num?) ?? 0).toDouble();
+    final totalAnswers = (overall['answerCount'] as num?)?.toInt() ?? 0;
+    final b = StringBuffer()
+      ..writeln('累计作答次数：${overall['answerCount']}')
+      ..writeln('已做题数：${overall['seenQuestions']} / ${overall['totalQuestions']}')
+      ..writeln('累计正确率：${totalAnswers == 0 ? '暂无' : '${(accuracy * 100).round()}%'}')
+      ..writeln('答对次数：${overall['correct']}，答错次数：${overall['wrong']}')
+      ..writeln('当前错题本：${overall['wrongActive']} 题，收藏：${overall['favorites']} 题')
+      ..writeln('\n各题型正确率：');
+    for (final r in typeStats) {
+      final t = (r['total'] as num?)?.toInt() ?? 0;
+      final c = (r['correct'] as num?)?.toInt() ?? 0;
+      b.writeln('- ${typeLabelOf(r['type']?.toString() ?? '')}：${_pct(c, t)}');
+    }
+    if (chapterStats.isNotEmpty) {
+      b.writeln('\n章节/考点正确率（做过的）：');
+      for (final r in chapterStats.take(12)) {
+        final t = (r['total'] as num?)?.toInt() ?? 0;
+        final c = (r['correct'] as num?)?.toInt() ?? 0;
+        b.writeln('- ${r['chapter'] ?? '未分类'}：${_pct(c, t)}');
+      }
+    }
+    if (papers.isNotEmpty) {
+      b.writeln('\n最近试卷成绩（最多 10 套）：');
+      for (final p in papers.take(10)) {
+        b.writeln('- ${formatDate(p['finished_at'])} ${p['paper_name'] ?? ''}：${formatScore(p['score'] as num?)} / ${p['full_score'] ?? '—'} 分，答对 ${p['correct_count'] ?? 0}/${p['total_count'] ?? '—'}');
+      }
+    }
+    if (daily.isNotEmpty) {
+      b.writeln('\n最近 7 天趋势：');
+      for (final d in daily) {
+        final t = (d['total'] as num?)?.toInt() ?? 0;
+        final c = (d['correct'] as num?)?.toInt() ?? 0;
+        b.writeln('- ${d['date']}：$t 题，正确率 ${_pct(c, t)}');
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      _summary = b.toString();
+      _hasData = totalAnswers > 0;
+      _loading = false;
+    });
+  }
+
+  Future<void> _analyze() async {
+    if (_analyzing || !_hasData) return;
+    final app = context.read<AppState>();
+    setState(() {
+      _analyzing = true;
+      _error = '';
+    });
+    try {
+      final text = await AiService(app).studyAnalysis(_summary);
+      if (!mounted) return;
+      setState(() => _result = text);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _error = '分析失败：$e');
+    } finally {
+      if (mounted) setState(() => _analyzing = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Scaffold(
+      appBar: AppBar(title: const Text('AI 学情分析')),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : ListView(
+              padding: const EdgeInsets.all(16),
+              children: [
+                Text('把做题量、正确率、各题型、错题和试卷成绩汇总给 AI，分析强弱项、趋势和下阶段建议。',
+                    style: TextStyle(fontSize: 13, color: theme.colorScheme.onSurfaceVariant)),
+                const SizedBox(height: 12),
+                Container(
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: theme.colorScheme.surfaceContainerHighest,
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: SelectableText(_summary, style: const TextStyle(fontSize: 12.5, height: 1.55)),
+                ),
+                const SizedBox(height: 12),
+                FilledButton.icon(
+                  onPressed: !_hasData || _analyzing ? null : _analyze,
+                  icon: _analyzing
+                      ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                      : const Icon(Icons.insights),
+                  label: Text(_analyzing ? '分析中...' : (_result.isEmpty ? '开始分析' : '重新分析')),
+                ),
+                if (!_hasData)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 12),
+                    child: Text('还没有做题记录，先做几题再来分析。', style: TextStyle(color: theme.colorScheme.onSurfaceVariant)),
+                  ),
+                if (_error.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 12),
+                    child: SelectableText(_error, style: TextStyle(color: theme.colorScheme.error)),
+                  ),
+                if (_result.isNotEmpty)
+                  Container(
+                    margin: const EdgeInsets.only(top: 16),
+                    padding: const EdgeInsets.all(16),
+                    decoration: BoxDecoration(
+                      color: theme.colorScheme.surface,
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(color: theme.colorScheme.outlineVariant),
+                    ),
+                    child: SelectableText(_result, style: const TextStyle(fontSize: 15, height: 1.65)),
+                  ),
+              ],
+            ),
+    );
+  }
+}
+
 class MeTab extends StatefulWidget {
   const MeTab({super.key});
 
@@ -2320,6 +3523,41 @@ class _MeTabState extends State<MeTab> {
         _profileCard(theme),
         const SizedBox(height: 12),
         _statsCard(theme, s, accuracy),
+        const SizedBox(height: 20),
+        Text('AI 学习工具', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: theme.colorScheme.onSurface)),
+        const SizedBox(height: 10),
+        Card(
+          child: Column(
+            children: [
+              _menuTile(
+                theme,
+                Icons.forum_outlined,
+                const Color(0xFF0891B2),
+                title: const Text('AI 问答'),
+                subtitle: const Text('不绑定题目，自由提问，保存历史对话'),
+                onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const AiQaScreen())),
+              ),
+              const Divider(indent: 64),
+              _menuTile(
+                theme,
+                Icons.auto_fix_high_outlined,
+                const Color(0xFF7C3AED),
+                title: const Text('AI 出题'),
+                subtitle: const Text('选科目、题型、数量和难度，现场生成练习'),
+                onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const AiGenerateScreen())),
+              ),
+              const Divider(indent: 64),
+              _menuTile(
+                theme,
+                Icons.insights_outlined,
+                const Color(0xFF2563EB),
+                title: const Text('AI 学情分析'),
+                subtitle: const Text('看强弱项、近期趋势和下阶段建议'),
+                onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const StudyAnalysisScreen())),
+              ),
+            ],
+          ),
+        ),
         const SizedBox(height: 20),
         Text('学习管理', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: theme.colorScheme.onSurface)),
         const SizedBox(height: 10),
@@ -2373,7 +3611,7 @@ class _MeTabState extends State<MeTab> {
                 Icons.settings_outlined,
                 const Color(0xFF64748B),
                 title: const Text('设置'),
-                subtitle: const Text('夜间模式、AI 配置'),
+                subtitle: const Text('夜间模式、AI 配置、AI 提示词'),
                 onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const SettingsScreen())),
               ),
             ],
@@ -2480,6 +3718,131 @@ class _MeTabState extends State<MeTab> {
 // ---------------------------------------------------------------------------
 // 错题本 / 收藏 / 试卷记录 / 统计
 // ---------------------------------------------------------------------------
+class WrongAnalysisScreen extends StatefulWidget {
+  final String? subject;
+  const WrongAnalysisScreen({super.key, this.subject});
+
+  @override
+  State<WrongAnalysisScreen> createState() => _WrongAnalysisScreenState();
+}
+
+class _WrongAnalysisScreenState extends State<WrongAnalysisScreen> {
+  final _repo = QuestionRepository();
+  bool _loading = true;
+  bool _analyzing = false;
+  String _result = '';
+  String _error = '';
+  List<Map<String, Object?>> _items = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _prepare();
+  }
+
+  Future<void> _prepare() async {
+    final qs = await _repo.getQuestions(subject: widget.subject, wrongOnly: true);
+    final states = await _repo.getAllStates();
+    final wrong = await _repo.getLatestWrongAnswers(qs.map((q) => q.id).toList());
+    final items = <Map<String, Object?>>[];
+    for (final q in qs) {
+      final s = states[q.id];
+      final wc = (s?['wrong_count'] as num?)?.toInt() ?? 0;
+      items.add({
+        'subject': q.subject,
+        'type': q.typeLabel.isEmpty ? typeLabelOf(q.type) : q.typeLabel,
+        'stem': q.stem,
+        'material': q.material ?? '',
+        'myAnswer': wrong[q.id] ?? (s?['last_answer'] as String?) ?? '',
+        'wrongCount': wc,
+        'explanation': q.explanation,
+      });
+    }
+    items.sort((a, b) => ((b['wrongCount'] as int?) ?? 0).compareTo((a['wrongCount'] as int?) ?? 0));
+    if (!mounted) return;
+    setState(() {
+      _items = items;
+      _loading = false;
+    });
+  }
+
+  Future<void> _analyze() async {
+    if (_items.isEmpty || _analyzing) return;
+    final app = context.read<AppState>();
+    setState(() {
+      _analyzing = true;
+      _error = '';
+    });
+    try {
+      final text = await AiService(app).analyzeWrong(
+        scope: widget.subject ?? '全部科目',
+        items: _items,
+      );
+      if (!mounted) return;
+      setState(() => _result = text);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _error = '分析失败：$e');
+    } finally {
+      if (mounted) setState(() => _analyzing = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Scaffold(
+      appBar: AppBar(title: const Text('AI 错题分析')),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : ListView(
+              padding: const EdgeInsets.all(16),
+              children: [
+                Text('分析范围：${widget.subject ?? '全部科目'} · ${_items.length} 道错题',
+                    style: TextStyle(fontSize: 14, color: theme.colorScheme.onSurfaceVariant)),
+                const SizedBox(height: 12),
+                FilledButton.icon(
+                  onPressed: _items.isEmpty || _analyzing ? null : _analyze,
+                  icon: _analyzing
+                      ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                      : const Icon(Icons.auto_awesome),
+                  label: Text(_analyzing ? '分析中...' : (_result.isEmpty ? '开始分析' : '重新分析')),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  '会发送：科目、题型、题干、最近一次错误答案、答错次数、解析。',
+                  style: TextStyle(fontSize: 12, color: theme.colorScheme.onSurfaceVariant),
+                ),
+                const SizedBox(height: 16),
+                if (_error.isNotEmpty)
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: theme.colorScheme.errorContainer,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: SelectableText(_error, style: TextStyle(color: theme.colorScheme.onErrorContainer)),
+                  ),
+                if (_result.isNotEmpty)
+                  Container(
+                    padding: const EdgeInsets.all(16),
+                    decoration: BoxDecoration(
+                      color: theme.colorScheme.surfaceContainerHighest,
+                      borderRadius: BorderRadius.circular(16),
+                    ),
+                    child: SelectableText(_result, style: const TextStyle(fontSize: 15, height: 1.65)),
+                  ),
+                if (_items.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.only(top: 32),
+                    child: Center(child: Text('当前范围还没有错题')),
+                  ),
+              ],
+            ),
+    );
+  }
+}
+
 class WrongBookScreen extends StatefulWidget {
   const WrongBookScreen({super.key});
 
@@ -2489,6 +3852,7 @@ class WrongBookScreen extends StatefulWidget {
 
 class _WrongBookScreenState extends State<WrongBookScreen> {
   final _repo = QuestionRepository();
+  final _scroll = ScrollController();
   String _subject = '全部';
   bool _loading = true;
   List<Question> _questions = [];
@@ -2500,8 +3864,15 @@ class _WrongBookScreenState extends State<WrongBookScreen> {
     _load();
   }
 
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
   Future<void> _load() async {
-    setState(() => _loading = true);
+    final offset = _scroll.hasClients ? _scroll.offset : 0.0;
+    setState(() => _loading = _questions.isEmpty);
     final qs = await _repo.getQuestions(subject: _subject == '全部' ? null : _subject, wrongOnly: true);
     final states = await _repo.getAllStates();
     if (!mounted) return;
@@ -2509,6 +3880,10 @@ class _WrongBookScreenState extends State<WrongBookScreen> {
       _questions = qs;
       _states = states;
       _loading = false;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scroll.hasClients) return;
+      _scroll.jumpTo(offset.clamp(0.0, _scroll.position.maxScrollExtent).toDouble());
     });
   }
 
@@ -2558,12 +3933,33 @@ class _WrongBookScreenState extends State<WrongBookScreen> {
             ),
           ),
           const SizedBox(height: 8),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: SizedBox(
+              width: double.infinity,
+              child: OutlinedButton.icon(
+                onPressed: _questions.isEmpty
+                    ? null
+                    : () => Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => WrongAnalysisScreen(
+                              subject: _subject == '全部' ? null : _subject,
+                            ),
+                          ),
+                        ),
+                icon: const Icon(Icons.auto_awesome_outlined),
+                label: Text('AI 错题分析（${_questions.length} 题）'),
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
           Expanded(
             child: _loading
                 ? const Center(child: CircularProgressIndicator())
                 : _questions.isEmpty
                     ? const Center(child: Text('还没有错题'))
                     : ListView.builder(
+                        controller: _scroll,
                         padding: const EdgeInsets.all(12),
                         itemCount: _questions.length,
                         itemBuilder: (_, i) {
@@ -2571,6 +3967,18 @@ class _WrongBookScreenState extends State<WrongBookScreen> {
                           final w = (_states[q.id]?['wrong_count'] as num?)?.toInt() ?? 0;
                           return Card(
                             child: ListTile(
+                              onTap: () async {
+                                await Navigator.of(context).push(
+                                  MaterialPageRoute<void>(
+                                    builder: (_) => PracticeScreen(
+                                      mode: 'wrong',
+                                      subject: q.subject,
+                                      fixedQuestions: [q],
+                                    ),
+                                  ),
+                                );
+                                if (mounted) _load();
+                              },
                               title: Text(q.stem, maxLines: 3, overflow: TextOverflow.ellipsis),
                               subtitle: Text('${q.subject} · 错 $w 次 · 答案 ${q.answer}', maxLines: 2, overflow: TextOverflow.ellipsis),
                               trailing: IconButton(
@@ -2601,6 +4009,7 @@ class FavoritesScreen extends StatefulWidget {
 
 class _FavoritesScreenState extends State<FavoritesScreen> {
   final _repo = QuestionRepository();
+  final _scroll = ScrollController();
   bool _loading = true;
   List<Question> _questions = [];
 
@@ -2610,13 +4019,24 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
     _load();
   }
 
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
   Future<void> _load() async {
-    setState(() => _loading = true);
+    final offset = _scroll.hasClients ? _scroll.offset : 0.0;
+    setState(() => _loading = _questions.isEmpty);
     final qs = await _repo.getQuestions(favoriteOnly: true);
     if (!mounted) return;
     setState(() {
       _questions = qs;
       _loading = false;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scroll.hasClients) return;
+      _scroll.jumpTo(offset.clamp(0.0, _scroll.position.maxScrollExtent).toDouble());
     });
   }
 
@@ -2650,12 +4070,25 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
                 : _questions.isEmpty
                     ? const Center(child: Text('还没有收藏'))
                     : ListView.builder(
+                        controller: _scroll,
                         padding: const EdgeInsets.all(12),
                         itemCount: _questions.length,
                         itemBuilder: (_, i) {
                           final q = _questions[i];
                           return Card(
                             child: ListTile(
+                              onTap: () async {
+                                await Navigator.of(context).push(
+                                  MaterialPageRoute<void>(
+                                    builder: (_) => PracticeScreen(
+                                      mode: 'favorite',
+                                      subject: q.subject,
+                                      fixedQuestions: [q],
+                                    ),
+                                  ),
+                                );
+                                if (mounted) _load();
+                              },
                               title: Text(q.stem, maxLines: 3, overflow: TextOverflow.ellipsis),
                               subtitle: Text('${q.subject} · ${q.typeLabel}'),
                               trailing: IconButton(
@@ -2838,6 +4271,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   final _key = TextEditingController();
   final _customBase = TextEditingController();
   final _customModel = TextEditingController();
+  final Map<String, TextEditingController> _promptCtrls = {};
   int _providerIndex = 0;
   String _model = '';
   bool _obscureKey = true;
@@ -2851,6 +4285,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
   void initState() {
     super.initState();
     final app = context.read<AppState>();
+    for (final key in aiPromptOrder) {
+      _promptCtrls[key] = TextEditingController(text: app.promptFor(key));
+    }
     _key.text = app.aiApiKey;
     final savedBase = app.aiBaseUrl.trim();
     int idx;
@@ -2883,6 +4320,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _key.dispose();
     _customBase.dispose();
     _customModel.dispose();
+    for (final c in _promptCtrls.values) {
+      c.dispose();
+    }
     super.dispose();
   }
 
@@ -3094,6 +4534,29 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           ),
           const SizedBox(height: 20),
+          Row(
+            children: [
+              Container(
+                width: 38,
+                height: 38,
+                decoration: BoxDecoration(
+                  color: const Color(0xFF7C3AED).withOpacity(0.12),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: const Icon(Icons.edit_note_rounded, color: Color(0xFF7C3AED), size: 22),
+              ),
+              const SizedBox(width: 10),
+              const Text('AI 提示词', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            '六项提示词都可以修改并立即生效；只控制角色和任务要求，题目、材料和输出格式由程序附带。',
+            style: TextStyle(fontSize: 13, color: theme.colorScheme.onSurfaceVariant),
+          ),
+          const SizedBox(height: 12),
+          for (final key in aiPromptOrder) _promptEditorCard(app, theme, key),
+          const SizedBox(height: 20),
           Card(
             child: Padding(
               padding: const EdgeInsets.all(16),
@@ -3103,7 +4566,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   Text('关于', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: theme.colorScheme.onSurface)),
                   const SizedBox(height: 8),
                   Text(
-                    '题库版本：399 题 / 11 套试卷\n全部试卷已补全；补充题会显示“补充题（非原题）”。\n错题、收藏、复习进度、试卷进度都保存在本机。',
+                    '题库版本：3412 题 / 128 套试卷 / 四科（语文、数学、职测、英语）\n补充题和 AI 出题会单独标记；错题、收藏、复习进度、试卷进度都保存在本机。',
                     style: TextStyle(fontSize: 13, height: 1.6, color: theme.colorScheme.onSurfaceVariant),
                   ),
                 ],
@@ -3111,6 +4574,66 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _promptEditorCard(AppState app, ThemeData theme, String key) {
+    final ctrl = _promptCtrls[key]!;
+    return Card(
+      margin: const EdgeInsets.only(bottom: 10),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'AI 提示词 · ${aiPromptLabels[key] ?? key}',
+                    style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: theme.colorScheme.onSurface),
+                  ),
+                ),
+                TextButton(
+                  onPressed: () async {
+                    await app.resetAiPrompt(key);
+                    ctrl.text = app.promptFor(key);
+                    if (mounted) setState(() {});
+                  },
+                  child: const Text('恢复默认'),
+                ),
+              ],
+            ),
+            TextField(
+              controller: ctrl,
+              maxLines: 4,
+              minLines: 2,
+              decoration: const InputDecoration(
+                border: OutlineInputBorder(),
+                isDense: true,
+                hintText: '输入提示词',
+              ),
+            ),
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.centerRight,
+              child: FilledButton.tonalIcon(
+                onPressed: () async {
+                  await app.setAiPrompt(key, ctrl.text);
+                  ctrl.text = app.promptFor(key);
+                  if (!mounted) return;
+                  setState(() {});
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text('${aiPromptLabels[key]}提示词已保存')),
+                  );
+                },
+                icon: const Icon(Icons.save_outlined, size: 18),
+                label: const Text('保存'),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

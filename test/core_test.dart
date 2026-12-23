@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:henan_danzhao_app/core.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 Question makeQuestion({
   required String type,
@@ -11,6 +12,7 @@ Question makeQuestion({
   List<Map<String, String>> options = const [],
   String id = 'TEST-1',
   int points = 1,
+  String source = '测试',
 }) {
   return Question.fromMap({
     'id': id,
@@ -38,7 +40,7 @@ Question makeQuestion({
     'supplement_note': null,
     'confidence': 'high',
     'note': null,
-    'source': '测试',
+    'source': source,
     'year': 2024,
     'source_url': '',
   });
@@ -169,5 +171,26 @@ void main() {
     final list = (jsonDecode(raw) as Map<String, dynamic>)['questions'] as List;
     expect(list.length, 3412);
     expect(list.every((q) => q['bank_visible'] is bool), isTrue);
+  });
+
+  test('AI prompts have defaults and can be saved/reset', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    SharedPreferences.setMockInitialValues({});
+    final app = AppState();
+    await app.load();
+    expect(app.promptFor('explain'), defaultAiPrompts['explain']);
+    await app.setAiPrompt('explain', '自定义讲解要求');
+    expect(app.promptFor('explain'), '自定义讲解要求');
+    final reloaded = AppState();
+    await reloaded.load();
+    expect(reloaded.promptFor('explain'), '自定义讲解要求');
+    await reloaded.resetAiPrompt('explain');
+    expect(reloaded.promptFor('explain'), defaultAiPrompts['explain']);
+  });
+
+  test('AI generated question is marked separately', () {
+    final q = makeQuestion(type: 'single', answer: 'A', source: 'AI 出题');
+    expect(q.isAiGenerated, isTrue);
+    expect(q.isOriginal, isTrue); // makeQuestion 默认字段，仅验证来源识别
   });
 }

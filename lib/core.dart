@@ -12,12 +12,40 @@ import 'package:sqflite/sqflite.dart';
 // ---------------------------------------------------------------------------
 // 设置
 // ---------------------------------------------------------------------------
+const Map<String, String> aiPromptLabels = {
+  'explain': '讲解',
+  'grade': '批改',
+  'wrong_analysis': '错题分析',
+  'generate': '出题',
+  'study_analysis': '学情分析',
+  'qa': '问答',
+};
+
+const List<String> aiPromptOrder = [
+  'explain',
+  'grade',
+  'wrong_analysis',
+  'generate',
+  'study_analysis',
+  'qa',
+];
+
+const Map<String, String> defaultAiPrompts = {
+  'explain': '你是河南单招考试辅导老师。请用简洁易懂的中文讲解题目：先给出答案，再解释为什么，指出易错点。不要编造题目信息。',
+  'grade': '你是河南单招考试阅卷老师。请严格依据参考答案和评分细则给分，不要因为学生表述与参考答案不同就扣分。逐条判断得分点。',
+  'wrong_analysis': '你是河南单招备考教练。根据错题列表分析：错得最多的题型和考点、常见错因、接下来怎么补。用中文，条理清楚，不要编造数据。',
+  'generate': '你是河南单招命题老师。请严格按给定科目、题型、数量和难度出题；题目要有唯一答案、完整解析，不得照抄已有题目，不要输出额外文字。',
+  'study_analysis': '你是河南单招学习规划老师。根据做题数据输出：强项、弱项、近期趋势、下阶段建议。要基于数据，不要编造。',
+  'qa': '你是河南单招考试答疑老师。按所选科目的答题方式进行讲解：先结论，再步骤或理由，必要时指出易错点。',
+};
+
 class AppState extends ChangeNotifier {
   bool darkMode = false;
   bool shuffleOptions = false;
   String aiBaseUrl = '';
   String aiApiKey = '';
   String aiModel = '';
+  Map<String, String> aiPrompts = {};
   SharedPreferences? _prefs;
 
   Future<void> load() async {
@@ -32,6 +60,15 @@ class AppState extends ChangeNotifier {
     if (aiModel == 'deepseek' && aiBaseUrl.contains('deepseek')) {
       aiModel = 'deepseek-flash';
       await _prefs?.setString('aiModel', aiModel);
+    }
+    final promptRaw = _prefs?.getString('aiPrompts');
+    if (promptRaw != null && promptRaw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(promptRaw) as Map;
+        for (final e in decoded.entries) {
+          aiPrompts[e.key.toString()] = e.value.toString();
+        }
+      } catch (_) {}
     }
   }
 
@@ -55,6 +92,28 @@ class AppState extends ChangeNotifier {
     await _prefs?.setString('aiBaseUrl', aiBaseUrl);
     await _prefs?.setString('aiApiKey', aiApiKey);
     await _prefs?.setString('aiModel', aiModel);
+  }
+
+  String promptFor(String key) {
+    final custom = aiPrompts[key]?.trim() ?? '';
+    return custom.isNotEmpty ? aiPrompts[key]! : defaultAiPrompts[key] ?? '';
+  }
+
+  Future<void> setAiPrompt(String key, String value) async {
+    final text = value.trim();
+    if (text.isEmpty || text == defaultAiPrompts[key]) {
+      aiPrompts.remove(key);
+    } else {
+      aiPrompts[key] = text;
+    }
+    notifyListeners();
+    await _prefs?.setString('aiPrompts', jsonEncode(aiPrompts));
+  }
+
+  Future<void> resetAiPrompt(String key) async {
+    aiPrompts.remove(key);
+    notifyListeners();
+    await _prefs?.setString('aiPrompts', jsonEncode(aiPrompts));
   }
 
   bool get aiConfigured =>
@@ -139,6 +198,7 @@ class Question {
       (isSubjective || gradingMode == 'ai' || answerType == 'reference' || !isAutoGradable);
   bool get isMultiple => type == 'multiple';
   bool get isChoice => type == 'single' || type == 'multiple' || type == 'judge';
+  bool get isAiGenerated => source == 'AI 出题';
 
   factory Question.fromMap(Map<String, Object?> m) {
     final options = <QuestionOption>[];
@@ -269,7 +329,7 @@ class DatabaseHelper {
     final path = p.join(dir, 'henan_danzhao.db');
     _db = await openDatabase(
       path,
-      version: 3,
+      version: 4,
       onCreate: (db, version) async {
         await _createTables(db);
       },
@@ -354,6 +414,46 @@ class DatabaseHelper {
       '''CREATE TABLE IF NOT EXISTS scratch_notes (
         question_id TEXT PRIMARY KEY, strokes_json TEXT NOT NULL, updated_at TEXT
       )''',
+      '''CREATE TABLE IF NOT EXISTS material_marks (
+        question_id TEXT PRIMARY KEY, ranges_json TEXT NOT NULL, updated_at TEXT
+      )''',
+      '''CREATE TABLE IF NOT EXISTS ai_chats (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        subject TEXT NOT NULL,
+        title TEXT,
+        created_at TEXT,
+        updated_at TEXT
+      )''',
+      '''CREATE TABLE IF NOT EXISTS ai_chat_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        chat_id INTEGER NOT NULL,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        created_at TEXT
+      )''',
+      '''CREATE TABLE IF NOT EXISTS ai_question_batches (
+        id TEXT PRIMARY KEY,
+        subject TEXT NOT NULL,
+        type TEXT NOT NULL,
+        count INTEGER NOT NULL,
+        difficulty TEXT NOT NULL,
+        created_at TEXT
+      )''',
+      '''CREATE TABLE IF NOT EXISTS ai_generated_questions (
+        id TEXT PRIMARY KEY, subject TEXT NOT NULL, paper_id TEXT NOT NULL,
+        paper_name TEXT NOT NULL, paper_order INTEGER NOT NULL,
+        type TEXT NOT NULL, type_label TEXT, stem TEXT NOT NULL, material TEXT,
+        options_json TEXT NOT NULL, answer TEXT NOT NULL, accepted_answers_json TEXT,
+        explanation TEXT, image_path TEXT, image_paths_json TEXT,
+        chapter TEXT, topic TEXT, points INTEGER NOT NULL DEFAULT 0,
+        answer_type TEXT, grading_mode TEXT,
+        is_auto_gradable INTEGER NOT NULL DEFAULT 0,
+        is_original INTEGER NOT NULL DEFAULT 0,
+        supplement_note TEXT, confidence TEXT, note TEXT, source TEXT,
+        year INTEGER, source_url TEXT, content_hash TEXT,
+        bank_visible INTEGER NOT NULL DEFAULT 0,
+        batch_id TEXT NOT NULL, difficulty TEXT, created_at TEXT
+      )''',
       'CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)',
       'CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT)',
       'CREATE INDEX IF NOT EXISTS idx_questions_subject ON questions(subject)',
@@ -365,6 +465,8 @@ class DatabaseHelper {
       'CREATE INDEX IF NOT EXISTS idx_uqs_favorite ON user_question_state(is_favorite)',
       'CREATE INDEX IF NOT EXISTS idx_logs_question ON answer_logs(question_id)',
       'CREATE INDEX IF NOT EXISTS idx_sessions_paper ON paper_sessions(paper_id, status)',
+      'CREATE INDEX IF NOT EXISTS idx_ai_chat_messages_chat ON ai_chat_messages(chat_id, id)',
+      'CREATE INDEX IF NOT EXISTS idx_ai_generated_batch ON ai_generated_questions(batch_id, paper_order)',
     ];
     for (final s in sql) {
       await db.execute(s);
@@ -601,21 +703,15 @@ class AiService {
     return buffer.toString();
   }
 
-  Stream<String> explain(Question q) async* {
+  Stream<String> streamChat(List<Map<String, String>> messages, {double temperature = 0.4}) async* {
     if (!app.aiConfigured) throw AiNotConfiguredException();
     final client = http.Client();
     try {
       final body = jsonEncode({
         'model': app.aiModel.trim(),
         'stream': true,
-        'temperature': 0.4,
-        'messages': [
-          {
-            'role': 'system',
-            'content': '你是河南单招考试辅导老师。请用简洁易懂的中文讲解题目：先给出答案，再解释为什么，指出易错点。不要编造题目信息。',
-          },
-          {'role': 'user', 'content': _questionText(q)},
-        ],
+        'temperature': temperature,
+        'messages': messages,
       });
       final req = http.Request('POST', _uri)
         ..headers.addAll(_headers)
@@ -655,9 +751,34 @@ class AiService {
     }
   }
 
+  Future<String> chat(List<Map<String, String>> messages,
+      {double temperature = 0.4, int timeoutSeconds = 120}) async {
+    if (!app.aiConfigured) throw AiNotConfiguredException();
+    final body = jsonEncode({
+      'model': app.aiModel.trim(),
+      'stream': false,
+      'temperature': temperature,
+      'messages': messages,
+    });
+    final resp = await http
+        .post(_uri, headers: _headers, body: body)
+        .timeout(Duration(seconds: timeoutSeconds));
+    if (resp.statusCode != 200) {
+      final text = utf8.decode(resp.bodyBytes, allowMalformed: true);
+      throw Exception('AI 请求失败（${resp.statusCode}）：${text.substring(0, min(text.length, 200))}');
+    }
+    final data = jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
+    return data['choices']?[0]?['message']?['content']?.toString() ?? '';
+  }
+
+  Stream<String> explain(Question q) => streamChat([
+        {'role': 'system', 'content': app.promptFor('explain')},
+        {'role': 'user', 'content': _questionText(q)},
+      ]);
+
   Future<AiGrade> grade(Question q, String userAnswer) async {
     if (!app.aiConfigured) throw AiNotConfiguredException();
-    final prompt = '''你是河南单招考试阅卷老师。请判断学生答案是否正确。
+    final prompt = '''请判断学生答案是否正确。
 只输出 JSON，不要输出其他文字，格式：
 {"correct": true, "feedback": "简短评语"}
 题目：
@@ -669,7 +790,7 @@ ${_questionText(q)}
       'stream': false,
       'temperature': 0.1,
       'messages': [
-        {'role': 'system', 'content': '你是严谨的阅卷老师。只输出指定 JSON。'},
+        {'role': 'system', 'content': app.promptFor('grade')},
         {'role': 'user', 'content': prompt},
       ],
     });
@@ -703,7 +824,7 @@ ${_questionText(q)}
     final maxScore = q.points > 0 ? q.points.toDouble() : 1.0;
     final material = (q.material ?? '').trim();
     final rubric = q.explanation.trim();
-    final prompt = '''你是河南单招考试阅卷老师。请严格依据参考答案和评分细则给分，不要因为学生表述与参考答案不同就扣分。
+    final prompt = '''请严格依据参考答案和评分细则给分，不要因为学生表述与参考答案不同就扣分。
 题目：
 ${q.stem}
 
@@ -725,7 +846,7 @@ ${userAnswer.trim().isEmpty ? '（未作答）' : userAnswer}
       'stream': false,
       'temperature': 0.1,
       'messages': [
-        {'role': 'system', 'content': '你是严谨的阅卷老师。按评分细则给分，只输出指定 JSON。'},
+        {'role': 'system', 'content': app.promptFor('grade')},
         {'role': 'user', 'content': prompt},
       ],
     });
@@ -757,6 +878,131 @@ ${userAnswer.trim().isEmpty ? '（未作答）' : userAnswer}
     } catch (_) {
       throw Exception('AI 批改结果无法解析，请重试');
     }
+  }
+
+  Stream<String> qaStream(String subject, List<Map<String, String>> history) {
+    final sys = '${app.promptFor('qa')}\n当前科目：$subject。请按该科目的知识范围和答题方式回答。';
+    return streamChat([
+      {'role': 'system', 'content': sys},
+      ...history,
+    ]);
+  }
+
+  Stream<String> followUp({
+    required Question q,
+    required String userAnswer,
+    required String existingContent,
+    required List<Map<String, String>> history,
+    required String question,
+  }) {
+    final ctx = StringBuffer()
+      ..writeln('以下是一道题及其已有讲解/批改内容，请你基于这些内容回答后续追问：')
+      ..writeln(_questionText(q))
+      ..writeln('我的答案：${userAnswer.trim().isEmpty ? '（未作答）' : userAnswer}')
+      ..writeln('已有讲解/批改：')
+      ..writeln(existingContent);
+    return streamChat([
+      {'role': 'system', 'content': '${app.promptFor('qa')}\n你正在为用户针对已有讲解/批改内容继续追问。要结合上下文作答，不要重复整段原文。'},
+      {'role': 'user', 'content': ctx.toString()},
+      ...history,
+      {'role': 'user', 'content': question},
+    ]);
+  }
+
+  Future<String> analyzeWrong({required String scope, required List<Map<String, Object?>> items}) async {
+    final b = StringBuffer('分析范围：$scope\n共 ${items.length} 道错题。\n');
+    for (var i = 0; i < items.length; i++) {
+      final e = items[i];
+      b.writeln('${i + 1}. 科目：${e['subject']}；题型：${e['type']}；答错次数：${e['wrongCount']}');
+      if ((e['stem'] ?? '').toString().trim().isNotEmpty) b.writeln('题干：${e['stem']}');
+      if ((e['material'] ?? '').toString().trim().isNotEmpty) b.writeln('材料：${e['material']}');
+      b.writeln('我的错误答案：${e['myAnswer'] ?? '（无记录）'}');
+      b.writeln('解析：${e['explanation'] ?? ''}');
+      b.writeln();
+    }
+    return chat([
+      {'role': 'system', 'content': app.promptFor('wrong_analysis')},
+      {'role': 'user', 'content': b.toString()},
+    ], temperature: 0.35, timeoutSeconds: 180);
+  }
+
+  Future<String> studyAnalysis(String dataSummary) async {
+    return chat([
+      {'role': 'system', 'content': app.promptFor('study_analysis')},
+      {'role': 'user', 'content': '以下是本机学习数据：\n$dataSummary\n请输出强弱项、趋势和下阶段建议。'},
+    ], temperature: 0.35, timeoutSeconds: 180);
+  }
+
+  Future<List<Map<String, dynamic>>> generateQuestions({
+    required String subject,
+    required String type,
+    required int count,
+    required String difficulty,
+  }) async {
+    const labels = {
+      'single': '单选',
+      'multiple': '多选',
+      'judge': '判断',
+      'fill': '填空',
+      'short': '简答',
+      'solve': '解答',
+      'essay': '作文',
+    };
+    final typeLabel = labels[type] ?? type;
+    final prompt = '''
+请为河南单招考试出 $count 道题。
+科目：$subject
+题型：$typeLabel（$type）
+难度：$difficulty
+
+只输出一个 JSON 对象，不要输出其他文字；数字题和选择题必须有明确、唯一、可判定的答案，并提供详细解析。
+格式：
+{"questions":[{"stem":"题干","material":null,"options":[{"key":"A","text":"选项"}],"answer":"A","accepted_answers":["A"],"explanation":"解析","points":2}]}
+要求：
+- options 仅选择题/判断题使用；判断题也给出选项和答案。
+- 填空题 answer 填答案文本，accepted_answers 可列出可接受写法。
+- 简答/解答/作文 answer 填参考答案或要点，不要编造不存在的条件。
+- 必须严格输出 $count 道题，每题与指定题型一致。
+''';
+    final content = await chat([
+      {'role': 'system', 'content': app.promptFor('generate')},
+      {'role': 'user', 'content': prompt},
+    ], temperature: 0.7, timeoutSeconds: 180);
+    final start = content.indexOf('{');
+    final end = content.lastIndexOf('}');
+    List<dynamic> raw = [];
+    if (start >= 0 && end > start) {
+      try {
+        final map = jsonDecode(content.substring(start, end + 1)) as Map<String, dynamic>;
+        raw = (map['questions'] as List?) ?? const [];
+      } catch (_) {
+        raw = [];
+      }
+    }
+    if (raw.isEmpty) {
+      final a = content.indexOf('[');
+      final b = content.lastIndexOf(']');
+      if (a >= 0 && b > a) {
+        try {
+          raw = jsonDecode(content.substring(a, b + 1)) as List;
+        } catch (_) {
+          raw = [];
+        }
+      }
+    }
+    if (raw.isEmpty) throw Exception('AI 出题返回格式无法解析，请重试');
+    final out = <Map<String, dynamic>>[];
+    for (final e in raw) {
+      if (e is Map) {
+        final m = Map<String, dynamic>.from(e);
+        if ((m['stem'] ?? '').toString().trim().isNotEmpty &&
+            (m['answer'] ?? '').toString().trim().isNotEmpty) {
+          out.add(m);
+        }
+      }
+    }
+    if (out.isEmpty) throw Exception('AI 没有返回可用题目，请重试');
+    return out;
   }
 }
 
@@ -821,7 +1067,16 @@ class QuestionRepository {
       ORDER BY q.paper_id, q.paper_order
     ''';
     final rows = await db.rawQuery(sql, args);
-    return rows.map(Question.fromMap).toList();
+    final out = rows.map(Question.fromMap).toList();
+    // 错题本/收藏允许出现 AI 现场出的题（独立表），但不混进正式刷题题库。
+    if (paperId == null && (wrongOnly || favoriteOnly)) {
+      out.addAll(await _getAiQuestionsForState(
+        subject: subject,
+        type: type,
+        wrongOnly: wrongOnly,
+      ));
+    }
+    return out;
   }
 
   Future<List<Question>> getQuestionsForPaper(String paperId) =>
@@ -1197,6 +1452,304 @@ class QuestionRepository {
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
   }
+
+  // ---- 语文材料划线 / 查找标记 ------------------------------------------------
+  Future<List<List<int>>> getMaterialMarks(String questionId) async {
+    final db = await _db;
+    final rows = await db.query('material_marks',
+        columns: ['ranges_json'], where: 'question_id = ?', whereArgs: [questionId], limit: 1);
+    if (rows.isEmpty) return [];
+    try {
+      final raw = jsonDecode((rows.first['ranges_json'] as String?) ?? '[]') as List;
+      final out = <List<int>>[];
+      for (final e in raw) {
+        if (e is List && e.length >= 2) {
+          final a = (e[0] as num).toInt();
+          final b = (e[1] as num).toInt();
+          if (a >= 0 && b > a) out.add([a, b]);
+        }
+      }
+      return out;
+    } catch (_) {
+      return [];
+    }
+  }
+
+  Future<void> saveMaterialMarks(String questionId, List<List<int>> ranges) async {
+    final db = await _db;
+    await db.insert(
+      'material_marks',
+      {
+        'question_id': questionId,
+        'ranges_json': jsonEncode(ranges),
+        'updated_at': DateTime.now().toUtc().toIso8601String(),
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  // ---- AI 问答会话 ----------------------------------------------------------
+  Future<int> createAiChat(String subject, {String? title}) async {
+    final db = await _db;
+    final now = DateTime.now().toUtc().toIso8601String();
+    return db.insert('ai_chats', {
+      'subject': subject,
+      'title': title,
+      'created_at': now,
+      'updated_at': now,
+    });
+  }
+
+  Future<List<Map<String, Object?>>> getAiChats() async {
+    final db = await _db;
+    final rows = await db.query('ai_chats', orderBy: 'updated_at DESC, id DESC');
+    return rows.map((r) => Map<String, Object?>.from(r)).toList();
+  }
+
+  Future<List<Map<String, Object?>>> getAiChatMessages(int chatId) async {
+    final db = await _db;
+    final rows = await db.query('ai_chat_messages',
+        where: 'chat_id = ?', whereArgs: [chatId], orderBy: 'id ASC');
+    return rows.map((r) => Map<String, Object?>.from(r)).toList();
+  }
+
+  Future<void> addAiChatMessage(int chatId, String role, String content) async {
+    final db = await _db;
+    final now = DateTime.now().toUtc().toIso8601String();
+    await db.insert('ai_chat_messages', {
+      'chat_id': chatId,
+      'role': role,
+      'content': content,
+      'created_at': now,
+    });
+    final chatRows = await db.query('ai_chats',
+        columns: ['title'], where: 'id = ?', whereArgs: [chatId], limit: 1);
+    String? title = chatRows.isEmpty ? null : chatRows.first['title'] as String?;
+    if (role == 'user' && (title == null || title.trim().isEmpty)) {
+      final t = content.trim().replaceAll(RegExp(r'\s+'), ' ');
+      title = t.length > 32 ? '${t.substring(0, 32)}…' : t;
+    }
+    await db.update(
+      'ai_chats',
+      {'title': title, 'updated_at': now},
+      where: 'id = ?',
+      whereArgs: [chatId],
+    );
+  }
+
+  Future<void> deleteAiChat(int chatId) async {
+    final db = await _db;
+    await db.delete('ai_chat_messages', where: 'chat_id = ?', whereArgs: [chatId]);
+    await db.delete('ai_chats', where: 'id = ?', whereArgs: [chatId]);
+  }
+
+  // ---- AI 出题（独立表，不进入正式题库/试卷） ---------------------------------
+  Future<void> saveAiQuestionBatch({
+    required String batchId,
+    required String subject,
+    required String type,
+    required int count,
+    required String difficulty,
+    required List<Question> questions,
+  }) async {
+    final db = await _db;
+    final now = DateTime.now().toUtc().toIso8601String();
+    await db.transaction((txn) async {
+      await txn.insert(
+        'ai_question_batches',
+        {
+          'id': batchId,
+          'subject': subject,
+          'type': type,
+          'count': count,
+          'difficulty': difficulty,
+          'created_at': now,
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+      final batch = txn.batch();
+      for (var i = 0; i < questions.length; i++) {
+        final q = questions[i];
+        batch.insert(
+          'ai_generated_questions',
+          {
+            'id': q.id,
+            'subject': q.subject,
+            'paper_id': q.paperId,
+            'paper_name': q.paperName,
+            'paper_order': i + 1,
+            'type': q.type,
+            'type_label': q.typeLabel,
+            'stem': q.stem,
+            'material': q.material,
+            'options_json': jsonEncode(q.options.map((o) => {'key': o.key, 'text': o.text}).toList()),
+            'answer': q.answer,
+            'accepted_answers_json': jsonEncode(q.acceptedAnswers),
+            'explanation': q.explanation,
+            'image_path': q.imagePath,
+            'image_paths_json': jsonEncode(q.imagePaths),
+            'chapter': q.chapter,
+            'topic': q.topic,
+            'points': q.points,
+            'answer_type': q.answerType,
+            'grading_mode': q.gradingMode,
+            'is_auto_gradable': q.isAutoGradable ? 1 : 0,
+            'is_original': 0,
+            'supplement_note': q.supplementNote,
+            'confidence': q.confidence,
+            'note': q.note,
+            'source': q.source,
+            'year': q.year,
+            'source_url': q.sourceUrl,
+            'content_hash': null,
+            'bank_visible': 0,
+            'batch_id': batchId,
+            'difficulty': difficulty,
+            'created_at': now,
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+      await batch.commit(noResult: true);
+    });
+  }
+
+  Future<List<Map<String, Object?>>> getAiQuestionBatches() async {
+    final db = await _db;
+    final rows = await db.query('ai_question_batches', orderBy: 'created_at DESC');
+    return rows.map((r) => Map<String, Object?>.from(r)).toList();
+  }
+
+  Future<List<Question>> getAiQuestionsByBatch(String batchId) async {
+    final db = await _db;
+    final rows = await db.query('ai_generated_questions',
+        where: 'batch_id = ?', whereArgs: [batchId], orderBy: 'paper_order ASC');
+    return rows.map(Question.fromMap).toList();
+  }
+
+  Future<List<Question>> _getAiQuestionsForState({
+    String? subject,
+    String? type,
+    required bool wrongOnly,
+  }) async {
+    final db = await _db;
+    final where = <String>['1 = 1'];
+    final args = <Object?>[];
+    if (subject != null) {
+      where.add('a.subject = ?');
+      args.add(subject);
+    }
+    if (type != null) {
+      where.add('a.type = ?');
+      args.add(type);
+    }
+    where.add(wrongOnly ? 's.is_wrong_active = 1' : 's.is_favorite = 1');
+    final rows = await db.rawQuery(
+      'SELECT a.* FROM ai_generated_questions a '
+      'JOIN user_question_state s ON s.question_id = a.id '
+      'WHERE ${where.join(' AND ')} ORDER BY s.updated_at DESC',
+      args,
+    );
+    return rows.map(Question.fromMap).toList();
+  }
+
+  // ---- 错题分析需要的最近一次错误答案 ----------------------------------------
+  Future<Map<String, String>> getLatestWrongAnswers(List<String> questionIds) async {
+    if (questionIds.isEmpty) return {};
+    final db = await _db;
+    final out = <String, String>{};
+    for (var i = 0; i < questionIds.length; i += 400) {
+      final subset = questionIds.sublist(i, i + 400 > questionIds.length ? questionIds.length : i + 400);
+      final marks = List.filled(subset.length, '?').join(',');
+      final rows = await db.rawQuery(
+        'SELECT question_id, user_answer FROM answer_logs '
+        'WHERE is_correct = 0 AND question_id IN ($marks) ORDER BY answered_at DESC, id DESC',
+        subset,
+      );
+      for (final r in rows) {
+        final id = r['question_id'] as String;
+        out.putIfAbsent(id, () => (r['user_answer'] as String?) ?? '');
+      }
+    }
+    return out;
+  }
+
+  // ---- 今日统计（按作答次数，昨日同口径） -------------------------------------
+  Future<Map<String, Object?>> getTodayStats() async {
+    final db = await _db;
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final yesterday = today.subtract(const Duration(days: 1));
+    final start = yesterday.toUtc().toIso8601String();
+    final end = today.add(const Duration(days: 1)).toUtc().toIso8601String();
+    final rows = await db.rawQuery(
+      'SELECT answered_at, is_correct FROM answer_logs WHERE answered_at >= ? AND answered_at < ?',
+      [start, end],
+    );
+    var tTotal = 0, tCorrect = 0, yTotal = 0, yCorrect = 0;
+    for (final r in rows) {
+      final raw = r['answered_at'] as String?;
+      if (raw == null) continue;
+      DateTime? dt;
+      try {
+        dt = DateTime.parse(raw).toLocal();
+      } catch (_) {
+        continue;
+      }
+      final isToday = dt.year == today.year && dt.month == today.month && dt.day == today.day;
+      final good = ((r['is_correct'] as num?)?.toInt() ?? 0) == 1;
+      if (isToday) {
+        tTotal++;
+        if (good) tCorrect++;
+      } else {
+        yTotal++;
+        if (good) yCorrect++;
+      }
+    }
+    return {
+      'todayTotal': tTotal,
+      'todayCorrect': tCorrect,
+      'todayAccuracy': tTotal == 0 ? null : tCorrect / tTotal,
+      'yesterdayTotal': yTotal,
+      'yesterdayCorrect': yCorrect,
+      'yesterdayAccuracy': yTotal == 0 ? null : yCorrect / yTotal,
+    };
+  }
+
+  Future<List<Map<String, Object?>>> getRecentDailyStats({int days = 7}) async {
+    final db = await _db;
+    final now = DateTime.now();
+    final start = DateTime(now.year, now.month, now.day).subtract(Duration(days: days - 1));
+    final rows = await db.rawQuery(
+      'SELECT answered_at, is_correct FROM answer_logs WHERE answered_at >= ?',
+      [start.toUtc().toIso8601String()],
+    );
+    final buckets = <String, List<int>>{};
+    for (final r in rows) {
+      final raw = r['answered_at'] as String?;
+      if (raw == null) continue;
+      DateTime? dt;
+      try {
+        dt = DateTime.parse(raw).toLocal();
+      } catch (_) {
+        continue;
+      }
+      final key = '${dt.year}-${dt.month.toString().padLeft(2, '0')}-${dt.day.toString().padLeft(2, '0')}';
+      final b = buckets.putIfAbsent(key, () => [0, 0]);
+      b[0]++;
+      if (((r['is_correct'] as num?)?.toInt() ?? 0) == 1) b[1]++;
+    }
+    final keys = buckets.keys.toList()..sort();
+    return [
+      for (final k in keys)
+        {
+          'date': k,
+          'total': buckets[k]![0],
+          'correct': buckets[k]![1],
+          'accuracy': buckets[k]![0] == 0 ? null : buckets[k]![1] / buckets[k]![0],
+        }
+    ];
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1209,6 +1762,7 @@ class PracticeController extends ChangeNotifier {
   final String? subject;
   final String? paperId;
   final String? type;
+  final List<Question>? fixedQuestions;
 
   List<Question> queue = [];
   List<QuestionOption> displayOptions = [];
@@ -1233,6 +1787,7 @@ class PracticeController extends ChangeNotifier {
     this.subject,
     this.paperId,
     this.type,
+    this.fixedQuestions,
   });
 
   Future<void> start() async {
@@ -1240,7 +1795,9 @@ class PracticeController extends ChangeNotifier {
     finished = false;
     notifyListeners();
     List<Question> base;
-    if (mode == 'wrong') {
+    if (fixedQuestions != null) {
+      base = List<Question>.from(fixedQuestions!);
+    } else if (mode == 'wrong') {
       base = await repo.getQuestions(subject: subject, paperId: paperId, type: type, wrongOnly: true);
     } else if (mode == 'favorite') {
       base = await repo.getQuestions(subject: subject, paperId: paperId, type: type, favoriteOnly: true);
@@ -1276,7 +1833,9 @@ class PracticeController extends ChangeNotifier {
     final random = Random();
     unseen.shuffle(random);
     others.shuffle(random);
-    if (mode == 'unseen') {
+    if (fixedQuestions != null) {
+      queue = List<Question>.from(fixedQuestions!);
+    } else if (mode == 'unseen') {
       queue = unseen;
     } else {
       queue = [...due, ...unseen, ...others];
