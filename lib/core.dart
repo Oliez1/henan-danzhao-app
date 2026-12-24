@@ -329,7 +329,7 @@ class DatabaseHelper {
     final path = p.join(dir, 'henan_danzhao.db');
     _db = await openDatabase(
       path,
-      version: 4,
+      version: 5,
       onCreate: (db, version) async {
         await _createTables(db);
       },
@@ -416,6 +416,12 @@ class DatabaseHelper {
       )''',
       '''CREATE TABLE IF NOT EXISTS material_marks (
         question_id TEXT PRIMARY KEY, ranges_json TEXT NOT NULL, updated_at TEXT
+      )''',
+      '''CREATE TABLE IF NOT EXISTS ai_followups (
+        context_key TEXT PRIMARY KEY,
+        initial_content TEXT,
+        messages_json TEXT NOT NULL,
+        updated_at TEXT
       )''',
       '''CREATE TABLE IF NOT EXISTS ai_chats (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1204,25 +1210,37 @@ class QuestionRepository {
 
   Future<Map<String, Object?>> getOverallStats() async {
     final db = await _db;
-    final totalQ = (await db.rawQuery('SELECT COUNT(*) c FROM questions WHERE bank_visible = 1')).first['c'] as int;
+    final totalQ = (await db.rawQuery(
+            'SELECT (SELECT COUNT(*) FROM questions WHERE bank_visible = 1) '
+            '+ (SELECT COUNT(*) FROM ai_generated_questions) AS c'))
+        .first['c'] as int;
     final seenQ = (await db.rawQuery(
-            'SELECT COUNT(*) c FROM user_question_state s JOIN questions q ON q.id = s.question_id '
-            'WHERE q.bank_visible = 1 AND s.seen_count > 0'))
+            'SELECT COUNT(*) c FROM user_question_state s WHERE s.seen_count > 0 AND ('
+            'EXISTS (SELECT 1 FROM questions q WHERE q.id = s.question_id AND q.bank_visible = 1) OR '
+            'EXISTS (SELECT 1 FROM ai_generated_questions a WHERE a.id = s.question_id))'))
         .first['c'] as int;
     final sums = (await db.rawQuery(
-            'SELECT COALESCE(SUM(s.correct_count),0) c, COALESCE(SUM(s.wrong_count),0) w '
-            'FROM user_question_state s JOIN questions q ON q.id = s.question_id WHERE q.bank_visible = 1'))
+            'SELECT COALESCE(SUM(correct_count),0) c, COALESCE(SUM(wrong_count),0) w FROM ('
+            'SELECT s.correct_count AS correct_count, s.wrong_count AS wrong_count '
+            'FROM user_question_state s JOIN questions q ON q.id = s.question_id WHERE q.bank_visible = 1 '
+            'UNION ALL '
+            'SELECT s.correct_count, s.wrong_count '
+            'FROM user_question_state s JOIN ai_generated_questions a ON a.id = s.question_id)'))
         .first;
     final wrongActive = (await db.rawQuery(
-            'SELECT COUNT(*) c FROM user_question_state s JOIN questions q ON q.id = s.question_id '
-            'WHERE q.bank_visible = 1 AND s.is_wrong_active = 1'))
+            'SELECT COUNT(*) c FROM user_question_state s WHERE s.is_wrong_active = 1 AND ('
+            'EXISTS (SELECT 1 FROM questions q WHERE q.id = s.question_id AND q.bank_visible = 1) OR '
+            'EXISTS (SELECT 1 FROM ai_generated_questions a WHERE a.id = s.question_id))'))
         .first['c'] as int;
     final favorites = (await db.rawQuery(
-            'SELECT COUNT(*) c FROM user_question_state s JOIN questions q ON q.id = s.question_id '
-            'WHERE q.bank_visible = 1 AND s.is_favorite = 1'))
+            'SELECT COUNT(*) c FROM user_question_state s WHERE s.is_favorite = 1 AND ('
+            'EXISTS (SELECT 1 FROM questions q WHERE q.id = s.question_id AND q.bank_visible = 1) OR '
+            'EXISTS (SELECT 1 FROM ai_generated_questions a WHERE a.id = s.question_id))'))
         .first['c'] as int;
     final logs = (await db.rawQuery(
-            'SELECT COUNT(*) c FROM answer_logs l JOIN questions q ON q.id = l.question_id WHERE q.bank_visible = 1'))
+            'SELECT (SELECT COUNT(*) FROM answer_logs l JOIN questions q ON q.id = l.question_id '
+            'WHERE q.bank_visible = 1) + (SELECT COUNT(*) FROM answer_logs l '
+            'JOIN ai_generated_questions a ON a.id = l.question_id) AS c'))
         .first['c'] as int;
     final c = (sums['c'] as num?)?.toInt() ?? 0;
     final w = (sums['w'] as num?)?.toInt() ?? 0;
@@ -1241,10 +1259,14 @@ class QuestionRepository {
   Future<Map<String, List<Map<String, Object?>>>> getTypeStats() async {
     final db = await _db;
     final rows = await db.rawQuery('''
-      SELECT q.type, COUNT(*) total, COALESCE(SUM(l.is_correct),0) correct
-      FROM answer_logs l JOIN questions q ON q.id = l.question_id
-      WHERE q.bank_visible = 1
-      GROUP BY q.type
+      SELECT type, COUNT(*) total, COALESCE(SUM(is_correct),0) correct FROM (
+        SELECT q.type AS type, l.is_correct AS is_correct
+        FROM answer_logs l JOIN questions q ON q.id = l.question_id
+        WHERE q.bank_visible = 1
+        UNION ALL
+        SELECT a.type AS type, l.is_correct AS is_correct
+        FROM answer_logs l JOIN ai_generated_questions a ON a.id = l.question_id
+      ) GROUP BY type
     ''');
     final list = rows.map((r) => Map<String, Object?>.from(r)).toList();
     return {'rows': list};
@@ -1253,10 +1275,14 @@ class QuestionRepository {
   Future<List<Map<String, Object?>>> getChapterStats() async {
     final db = await _db;
     final rows = await db.rawQuery('''
-      SELECT q.chapter, COUNT(*) total, COALESCE(SUM(l.is_correct),0) correct
-      FROM answer_logs l JOIN questions q ON q.id = l.question_id
-      WHERE q.bank_visible = 1
-      GROUP BY q.chapter ORDER BY total DESC LIMIT 20
+      SELECT chapter, COUNT(*) total, COALESCE(SUM(is_correct),0) correct FROM (
+        SELECT q.chapter AS chapter, l.is_correct AS is_correct
+        FROM answer_logs l JOIN questions q ON q.id = l.question_id
+        WHERE q.bank_visible = 1
+        UNION ALL
+        SELECT a.chapter AS chapter, l.is_correct AS is_correct
+        FROM answer_logs l JOIN ai_generated_questions a ON a.id = l.question_id
+      ) GROUP BY chapter ORDER BY total DESC LIMIT 20
     ''');
     return rows.map((r) => Map<String, Object?>.from(r)).toList();
   }
@@ -1486,6 +1512,78 @@ class QuestionRepository {
       },
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
+  }
+
+  // ---- AI 追问记录（按题目/批改上下文保存；讲解正文也按题保存） ------------------
+  Future<Map<String, Object?>?> getAiFollowup(String contextKey) async {
+    final db = await _db;
+    final rows = await db.query('ai_followups',
+        where: 'context_key = ?', whereArgs: [contextKey], limit: 1);
+    if (rows.isEmpty) return null;
+    final messages = <Map<String, String>>[];
+    try {
+      final raw = jsonDecode((rows.first['messages_json'] as String?) ?? '[]');
+      if (raw is List) {
+        for (final e in raw) {
+          if (e is Map) {
+            final role = (e['role'] ?? '').toString();
+            final content = (e['content'] ?? '').toString();
+            if ((role == 'user' || role == 'assistant') && content.isNotEmpty) {
+              messages.add({'role': role, 'content': content});
+            }
+          }
+        }
+      }
+    } catch (_) {}
+    return {
+      'initial_content': rows.first['initial_content'],
+      'messages': messages,
+    };
+  }
+
+  Future<void> saveAiFollowupInitial(String contextKey, String initialContent) async {
+    final db = await _db;
+    final now = DateTime.now().toUtc().toIso8601String();
+    final rows = await db.query('ai_followups',
+        where: 'context_key = ?', whereArgs: [contextKey], limit: 1);
+    if (rows.isEmpty) {
+      await db.insert('ai_followups', {
+        'context_key': contextKey,
+        'initial_content': initialContent,
+        'messages_json': '[]',
+        'updated_at': now,
+      });
+    } else {
+      await db.update(
+        'ai_followups',
+        {'initial_content': initialContent, 'updated_at': now},
+        where: 'context_key = ?',
+        whereArgs: [contextKey],
+      );
+    }
+  }
+
+  Future<void> saveAiFollowupMessages(String contextKey, List<Map<String, String>> messages) async {
+    final db = await _db;
+    final now = DateTime.now().toUtc().toIso8601String();
+    final json = jsonEncode(messages);
+    final rows = await db.query('ai_followups',
+        where: 'context_key = ?', whereArgs: [contextKey], limit: 1);
+    if (rows.isEmpty) {
+      await db.insert('ai_followups', {
+        'context_key': contextKey,
+        'initial_content': null,
+        'messages_json': json,
+        'updated_at': now,
+      });
+    } else {
+      await db.update(
+        'ai_followups',
+        {'messages_json': json, 'updated_at': now},
+        where: 'context_key = ?',
+        whereArgs: [contextKey],
+      );
+    }
   }
 
   // ---- AI 问答会话 ----------------------------------------------------------

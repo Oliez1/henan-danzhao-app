@@ -518,12 +518,14 @@ class AiFollowUpPanel extends StatefulWidget {
   final String userAnswer;
   final String existingContent;
   final bool enabled;
+  final String? storageKey;
   const AiFollowUpPanel({
     super.key,
     required this.question,
     required this.userAnswer,
     required this.existingContent,
     this.enabled = true,
+    this.storageKey,
   });
 
   @override
@@ -531,12 +533,66 @@ class AiFollowUpPanel extends StatefulWidget {
 }
 
 class _AiFollowUpPanelState extends State<AiFollowUpPanel> {
+  final _repo = QuestionRepository();
   final _input = TextEditingController();
   final List<Map<String, String>> _messages = [];
   StreamSubscription<String>? _sub;
   String _streaming = '';
   String _error = '';
   bool _sending = false;
+  bool _loaded = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadSaved();
+  }
+
+  @override
+  void didUpdateWidget(covariant AiFollowUpPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.storageKey != widget.storageKey) {
+      _sub?.cancel();
+      _sub = null;
+      _messages.clear();
+      _streaming = '';
+      _error = '';
+      _sending = false;
+      _loaded = false;
+      _loadSaved();
+    }
+  }
+
+  Future<void> _loadSaved() async {
+    final key = widget.storageKey;
+    if (key == null) {
+      if (mounted) setState(() => _loaded = true);
+      return;
+    }
+    final saved = await _repo.getAiFollowup(key);
+    if (!mounted || widget.storageKey != key) return;
+    final rawMessages = saved?['messages'];
+    _messages.clear();
+    if (rawMessages is List) {
+      for (final e in rawMessages) {
+        if (e is Map) {
+          _messages.add({
+            'role': (e['role'] ?? 'assistant').toString(),
+            'content': (e['content'] ?? '').toString(),
+          });
+        }
+      }
+    }
+    setState(() => _loaded = true);
+  }
+
+  Future<void> _persist() async {
+    final key = widget.storageKey;
+    if (key == null || key.isEmpty) return;
+    try {
+      await _repo.saveAiFollowupMessages(key, _messages);
+    } catch (_) {}
+  }
 
   @override
   void dispose() {
@@ -547,7 +603,7 @@ class _AiFollowUpPanelState extends State<AiFollowUpPanel> {
 
   Future<void> _send() async {
     final text = _input.text.trim();
-    if (text.isEmpty || _sending || !widget.enabled) return;
+    if (text.isEmpty || _sending || !widget.enabled || !_loaded) return;
     final app = context.read<AppState>();
     if (!app.aiConfigured) {
       setState(() => _error = '未配置 AI，请到“我 → 设置 → AI 服务”填写配置。');
@@ -561,6 +617,7 @@ class _AiFollowUpPanelState extends State<AiFollowUpPanel> {
       _streaming = '';
       _error = '';
     });
+    await _persist();
     _sub?.cancel();
     _sub = AiService(app).followUp(
       q: widget.question,
@@ -582,7 +639,7 @@ class _AiFollowUpPanelState extends State<AiFollowUpPanel> {
           _sub = null;
         });
       },
-      onDone: () {
+      onDone: () async {
         final reply = _streaming.trim();
         if (!mounted) return;
         setState(() {
@@ -591,11 +648,12 @@ class _AiFollowUpPanelState extends State<AiFollowUpPanel> {
           _sub = null;
           if (reply.isNotEmpty) _messages.add({'role': 'assistant', 'content': reply});
         });
+        await _persist();
       },
     );
   }
 
-  void _clear() {
+  Future<void> _clear() async {
     _sub?.cancel();
     _sub = null;
     _input.clear();
@@ -605,6 +663,7 @@ class _AiFollowUpPanelState extends State<AiFollowUpPanel> {
       _error = '';
       _sending = false;
     });
+    await _persist();
   }
 
   Widget _bubble(ThemeData theme, String role, String content) {
@@ -627,7 +686,7 @@ class _AiFollowUpPanelState extends State<AiFollowUpPanel> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final busy = _sending;
+    final busy = _sending || !_loaded;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -695,6 +754,7 @@ class AiExplanationSheet extends StatefulWidget {
 }
 
 class _AiExplanationSheetState extends State<AiExplanationSheet> {
+  final _repo = QuestionRepository();
   final _buffer = StringBuffer();
   StreamSubscription<String>? _sub;
   String? _error;
@@ -703,6 +763,24 @@ class _AiExplanationSheetState extends State<AiExplanationSheet> {
   @override
   void initState() {
     super.initState();
+    _initExplain();
+  }
+
+  Future<void> _initExplain() async {
+    final key = 'explain:${widget.question.id}';
+    Map<String, Object?>? saved;
+    try {
+      saved = await _repo.getAiFollowup(key);
+    } catch (_) {}
+    if (!mounted) return;
+    final savedText = saved?['initial_content'] as String?;
+    if (savedText != null && savedText.trim().isNotEmpty) {
+      setState(() {
+        _buffer.write(savedText);
+        _done = true;
+      });
+      return;
+    }
     _sub = AiService(widget.app).explain(widget.question).listen(
       (chunk) {
         if (!mounted) return;
@@ -715,6 +793,8 @@ class _AiExplanationSheetState extends State<AiExplanationSheet> {
       onDone: () {
         if (!mounted) return;
         setState(() => _done = true);
+        final content = _buffer.toString().trim();
+        if (content.isNotEmpty) _repo.saveAiFollowupInitial(key, content);
       },
     );
   }
@@ -755,6 +835,46 @@ class _AiExplanationSheetState extends State<AiExplanationSheet> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
+                      ExpansionTile(
+                        tilePadding: EdgeInsets.zero,
+                        childrenPadding: const EdgeInsets.only(bottom: 8),
+                        title: const Row(
+                          children: [
+                            Icon(Icons.article_outlined, size: 18),
+                            SizedBox(width: 6),
+                            Text('查看原题', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
+                          ],
+                        ),
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: Theme.of(context).colorScheme.surfaceContainerHighest,
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                QuestionBody(
+                                  question: widget.question,
+                                  options: widget.question.options,
+                                  selectedAnswer: widget.userAnswer,
+                                  enabled: false,
+                                ),
+                                if (widget.userAnswer.trim().isNotEmpty)
+                                  Padding(
+                                    padding: const EdgeInsets.only(top: 8),
+                                    child: SelectableText(
+                                      '我的答案：${widget.userAnswer}',
+                                      style: TextStyle(fontSize: 13, color: Theme.of(context).colorScheme.onSurfaceVariant),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
                       _error != null
                           ? SelectableText('讲解失败：$_error', style: TextStyle(color: Theme.of(context).colorScheme.error))
                           : text.isEmpty
@@ -765,6 +885,7 @@ class _AiExplanationSheetState extends State<AiExplanationSheet> {
                           question: widget.question,
                           userAnswer: widget.userAnswer,
                           existingContent: text,
+                          storageKey: 'explain:${widget.question.id}',
                         ),
                     ],
                   ),
@@ -2535,6 +2656,7 @@ class _PaperResultScreenState extends State<PaperResultScreen> {
                 question: q,
                 userAnswer: ua,
                 existingContent: _gradeContext(grade),
+                storageKey: 'grade:${_result.sessionId}:${q.id}',
               ),
             ] else if (err != null)
               Text('待批改：$err', style: TextStyle(color: theme.colorScheme.error, fontSize: 13))
@@ -3516,10 +3638,6 @@ class _MeTabState extends State<MeTab> {
 
   Future<void> _load() async {
     final s = await _repo.getOverallStats();
-    final aiWrong = (await _repo.getQuestions(wrongOnly: true)).where((q) => q.isAiGenerated).length;
-    final aiFavorite = (await _repo.getQuestions(favoriteOnly: true)).where((q) => q.isAiGenerated).length;
-    s['wrongActive'] = ((s['wrongActive'] as num?)?.toInt() ?? 0) + aiWrong;
-    s['favorites'] = ((s['favorites'] as num?)?.toInt() ?? 0) + aiFavorite;
     if (!mounted) return;
     setState(() => _stats = s);
   }
